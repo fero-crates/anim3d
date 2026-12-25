@@ -1,0 +1,372 @@
+//! 3D bounding volumes and view frustum culling: [`Aabb`], [`BoundingSphere`], and [`Frustum`].
+
+use math::{Mat4, Vec3, Vec4};
+
+/// 3D axis-aligned bounding box defined by inclusive `[min, max]` corners.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Aabb {
+    /// Minimum corner along each axis.
+    pub min: Vec3,
+    /// Maximum corner along each axis.
+    pub max: Vec3,
+}
+
+impl Default for Aabb {
+    #[inline]
+    fn default() -> Aabb {
+        Aabb::EMPTY
+    }
+}
+
+impl Aabb {
+    /// Inverted empty bounding box suitable as the initial accumulator for [`Aabb::expand`].
+    pub const EMPTY: Aabb = Aabb {
+        min: Vec3::MAX,
+        max: Vec3::MIN,
+    };
+
+    /// Creates an AABB from minimum and maximum corners.
+    #[inline]
+    pub const fn new(min: Vec3, max: Vec3) -> Aabb {
+        Aabb { min, max }
+    }
+
+    /// Creates an AABB from a center point and non-negative half-extents.
+    #[inline]
+    pub fn from_center_extents(center: Vec3, extents: Vec3) -> Aabb {
+        Aabb {
+            min: center - extents,
+            max: center + extents,
+        }
+    }
+
+    /// Computes the tightest AABB enclosing `points` (returns [`Aabb::EMPTY`] if empty).
+    pub fn from_points(points: &[Vec3]) -> Aabb {
+        let mut aabb = Aabb::EMPTY;
+        for &p in points.iter() {
+            aabb.expand(p);
+        }
+        aabb
+    }
+
+    /// Returns `true` if `min > max` along any axis.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
+    }
+
+    /// Expands this AABB in place to include `point`.
+    #[inline]
+    pub fn expand(&mut self, point: Vec3) {
+        self.min = self.min.min(point);
+        self.max = self.max.max(point);
+    }
+
+    /// Expands this AABB in place to enclose `other`.
+    #[inline]
+    pub fn expand_aabb(&mut self, other: Aabb) {
+        if other.is_empty() {
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+    }
+
+    /// Returns the transformed conservative world-space AABB after applying affine matrix `m`.
+    ///
+    /// Uses Arvo's axis-extent projection method, which is exact for all affine transforms
+    /// (translation, rotation, non-uniform scale, reflection, and shear).
+    pub fn transform(&self, m: Mat4) -> Aabb {
+        if self.is_empty() {
+            return Aabb::EMPTY;
+        }
+        let c = m.transform_point3(self.center());
+        let e = self.extents();
+        let new_extents = m.x_axis.truncate().abs() * e.x
+            + m.y_axis.truncate().abs() * e.y
+            + m.z_axis.truncate().abs() * e.z;
+        Aabb::from_center_extents(c, new_extents)
+    }
+
+    /// Returns the geometric center `(min + max) * 0.5`.
+    #[inline]
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Returns the half-extents `(max - min) * 0.5` along each axis.
+    #[inline]
+    pub fn extents(&self) -> Vec3 {
+        (self.max - self.min) * 0.5
+    }
+
+    /// Returns the full dimensions `(max - min)` along each axis.
+    #[inline]
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
+    }
+
+    /// Returns `true` if `point` lies inside or on the boundary of this AABB.
+    #[inline]
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        !self.is_empty()
+            && point.x >= self.min.x
+            && point.x <= self.max.x
+            && point.y >= self.min.y
+            && point.y <= self.max.y
+            && point.z >= self.min.z
+            && point.z <= self.max.z
+    }
+
+    /// Returns `true` if `self` and `other` overlap or touch.
+    #[inline]
+    pub fn intersects_aabb(&self, other: Aabb) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
+    /// Returns a bounding sphere enclosing this AABB.
+    #[inline]
+    pub fn bounding_sphere(&self) -> BoundingSphere {
+        if self.is_empty() {
+            return BoundingSphere::new(Vec3::ZERO, 0.0);
+        }
+        BoundingSphere::new(self.center(), self.extents().length())
+    }
+}
+
+/// 3D bounding sphere defined by `center` and `radius`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
+pub struct BoundingSphere {
+    /// Sphere center in world or local space.
+    pub center: Vec3,
+    /// Non-negative sphere radius.
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    /// Creates a new bounding sphere.
+    #[inline]
+    pub const fn new(center: Vec3, radius: f32) -> BoundingSphere {
+        BoundingSphere { center, radius }
+    }
+
+    /// Computes a bounding sphere enclosing `aabb`.
+    #[inline]
+    pub fn from_aabb(aabb: Aabb) -> BoundingSphere {
+        aabb.bounding_sphere()
+    }
+
+    /// Computes a bounding sphere enclosing all `points`.
+    pub fn from_points(points: &[Vec3]) -> BoundingSphere {
+        if points.is_empty() {
+            return BoundingSphere::new(Vec3::ZERO, 0.0);
+        }
+        let aabb = Aabb::from_points(points);
+        let center = aabb.center();
+        let mut max_r2 = 0.0f32;
+        for &p in points.iter() {
+            let d2 = (p - center).length_squared();
+            if d2 > max_r2 {
+                max_r2 = d2;
+            }
+        }
+        BoundingSphere::new(center, max_r2.sqrt())
+    }
+
+    /// Returns `true` if `point` lies inside or on the sphere surface.
+    #[inline]
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        (point - self.center).length_squared() <= self.radius * self.radius
+    }
+
+    /// Returns `true` if `self` overlaps or touches `other`.
+    #[inline]
+    pub fn intersects_sphere(&self, other: BoundingSphere) -> bool {
+        let r = self.radius + other.radius;
+        (self.center - other.center).length_squared() <= r * r
+    }
+
+    /// Returns `true` if `self` overlaps or touches `aabb`.
+    #[inline]
+    pub fn intersects_aabb(&self, aabb: Aabb) -> bool {
+        if aabb.is_empty() {
+            return false;
+        }
+        let closest = self.center.clamp(aabb.min, aabb.max);
+        (closest - self.center).length_squared() <= self.radius * self.radius
+    }
+}
+
+/// Six-plane 3D view frustum for visibility culling.
+///
+/// Each plane is stored as a normalized `Vec4(nx, ny, nz, d)` whose inward-pointing unit normal
+/// `(nx, ny, nz)` satisfies `nx * x + ny * y + nz * z + d >= 0` for visible points.
+///
+/// Plane order is `[left, right, bottom, top, near, far]`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Frustum {
+    /// Six normalized inward-pointing frustum planes `[left, right, bottom, top, near, far]`.
+    pub planes: [Vec4; 6],
+}
+
+impl Frustum {
+    /// Extracts 6 normalized inward-pointing frustum planes from a view-projection matrix `vp`
+    /// using WebGPU / Direct3D 12 / Metal / Vulkan `[0, 1]` clip-space Z conventions.
+    pub fn from_view_proj(vp: Mat4) -> Frustum {
+        let t = vp.transpose();
+        let r0 = t.x_axis;
+        let r1 = t.y_axis;
+        let r2 = t.z_axis;
+        let r3 = t.w_axis;
+
+        Frustum {
+            planes: [
+                normalize_plane(r3 + r0), // left:   x >= -w
+                normalize_plane(r3 - r0), // right:  x <=  w
+                normalize_plane(r3 + r1), // bottom: y >= -w
+                normalize_plane(r3 - r1), // top:    y <=  w
+                normalize_plane(r2),      // near:   z >=  0
+                normalize_plane(r3 - r2), // far:    z <=  w
+            ],
+        }
+    }
+
+    /// Returns `true` if `point` lies inside or on the boundary of the frustum.
+    #[inline]
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        for plane in self.planes.iter() {
+            if plane.truncate().dot(point) + plane.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `aabb` intersects or lies inside the frustum.
+    pub fn intersects_aabb(&self, aabb: Aabb) -> bool {
+        if aabb.is_empty() {
+            return false;
+        }
+        let c = aabb.center();
+        let e = aabb.extents();
+        for plane in self.planes.iter() {
+            let n = plane.truncate();
+            let dist = n.dot(c) + plane.w;
+            let radius = e.x * n.x.abs() + e.y * n.y.abs() + e.z * n.z.abs();
+            if dist < -radius {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `sphere` intersects or lies inside the frustum.
+    pub fn intersects_sphere(&self, sphere: BoundingSphere) -> bool {
+        for plane in self.planes.iter() {
+            let dist = plane.truncate().dot(sphere.center) + plane.w;
+            if dist < -sphere.radius {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn normalize_plane(p: Vec4) -> Vec4 {
+    let len = p.truncate().length();
+    if len > 1e-12 {
+        p / len
+    } else {
+        Vec4::new(0.0, 1.0, 0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use math::{Mat4, Quat, Vec3, vec3};
+
+    use super::{Aabb, BoundingSphere, Frustum};
+
+    #[test]
+    fn aabb_basic_operations() {
+        let mut aabb = Aabb::from_points(&[vec3(-1.0, 0.0, 2.0), vec3(3.0, 4.0, -2.0)]);
+        assert!(!aabb.is_empty());
+        assert_eq!(aabb.min, vec3(-1.0, 0.0, -2.0));
+        assert_eq!(aabb.max, vec3(3.0, 4.0, 2.0));
+        assert!(aabb.center().abs_diff_eq(vec3(1.0, 2.0, 0.0), 1e-6));
+        assert!(aabb.extents().abs_diff_eq(vec3(2.0, 2.0, 2.0), 1e-6));
+
+        aabb.expand(vec3(5.0, -1.0, 0.0));
+        assert_eq!(aabb.min, vec3(-1.0, -1.0, -2.0));
+        assert_eq!(aabb.max, vec3(5.0, 4.0, 2.0));
+
+        let other = Aabb::new(vec3(4.0, 3.0, 1.0), vec3(6.0, 5.0, 3.0));
+        let far = Aabb::new(vec3(10.0, 10.0, 10.0), vec3(12.0, 12.0, 12.0));
+        assert!(aabb.intersects_aabb(other));
+        assert!(!aabb.intersects_aabb(far));
+    }
+
+    #[test]
+    fn aabb_transform_rotation_and_translation() {
+        let unit = Aabb::from_center_extents(Vec3::ZERO, Vec3::ONE);
+        let m = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+            vec3(10.0, 2.0, -3.0),
+        );
+        let transformed = unit.transform(m);
+        let expected_xz = std::f32::consts::SQRT_2;
+        assert!(
+            transformed
+                .center()
+                .abs_diff_eq(vec3(10.0, 2.0, -3.0), 1e-5)
+        );
+        assert!(
+            transformed
+                .extents()
+                .abs_diff_eq(vec3(expected_xz, 1.0, expected_xz), 1e-5)
+        );
+    }
+
+    #[test]
+    fn frustum_culls_aabb_and_sphere() {
+        let view = Mat4::look_at_rh(vec3(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(60.0f32.to_radians(), 16.0 / 9.0, 1.0, 50.0);
+        let frustum = Frustum::from_view_proj(proj * view);
+
+        // Planes must be normalized
+        for plane in frustum.planes.iter() {
+            assert!((plane.truncate().length() - 1.0).abs() < 1e-5);
+        }
+
+        // Inside
+        let box_in = Aabb::from_center_extents(Vec3::ZERO, vec3(1.0, 1.0, 1.0));
+        assert!(frustum.intersects_aabb(box_in));
+        assert!(frustum.intersects_sphere(BoundingSphere::new(Vec3::ZERO, 1.0)));
+
+        // Behind camera (z = +15)
+        let box_behind = Aabb::from_center_extents(vec3(0.0, 0.0, 15.0), vec3(1.0, 1.0, 1.0));
+        assert!(!frustum.intersects_aabb(box_behind));
+        assert!(!frustum.intersects_sphere(BoundingSphere::new(vec3(0.0, 0.0, 15.0), 1.0)));
+
+        // Beyond far plane (z = -60, far is at z = -40)
+        let box_far = Aabb::from_center_extents(vec3(0.0, 0.0, -60.0), vec3(1.0, 1.0, 1.0));
+        assert!(!frustum.intersects_aabb(box_far));
+
+        // Far off to the right
+        let box_right = Aabb::from_center_extents(vec3(100.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+        assert!(!frustum.intersects_aabb(box_right));
+        assert!(!frustum.intersects_sphere(BoundingSphere::new(vec3(100.0, 0.0, 0.0), 1.0)));
+    }
+}

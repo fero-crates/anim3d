@@ -1,0 +1,634 @@
+//! Hierarchical skeletal animation: [`Skeleton`], [`Joint`], [`Pose`], keyframe tracks,
+//! [`AnimClip3d`], skinning matrices, and socket attachment transforms.
+
+use math::{Mat4, Quat, Vec3};
+
+/// A single joint (bone) inside a [`Skeleton`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joint {
+    /// Human-readable joint name (e.g. `"pelvis"`, `"spine"`, `"hand_r"`).
+    pub name: String,
+    /// Optional index of the parent joint in [`Skeleton::joints`].
+    pub parent: Option<usize>,
+    /// Bind/rest-pose local translation relative to `parent`.
+    pub rest_t: Vec3,
+    /// Bind/rest-pose local rotation relative to `parent`.
+    pub rest_r: Quat,
+    /// Bind/rest-pose local scale relative to `parent`.
+    pub rest_s: Vec3,
+    /// Inverse bind-pose matrix transforming mesh bind space into joint local space.
+    pub inverse_bind: Mat4,
+}
+
+impl Joint {
+    /// Creates a joint with an identity inverse-bind matrix (call
+    /// [`Skeleton::compute_inverse_binds`] or [`Joint::with_inverse_bind`] once the hierarchy
+    /// is assembled).
+    pub fn new(
+        name: &str,
+        parent: Option<usize>,
+        rest_t: Vec3,
+        rest_r: Quat,
+        rest_s: Vec3,
+    ) -> Joint {
+        Joint {
+            name: name.to_string(),
+            parent,
+            rest_t,
+            rest_r,
+            rest_s,
+            inverse_bind: Mat4::IDENTITY,
+        }
+    }
+
+    /// Sets an explicit inverse-bind matrix on this joint.
+    #[inline]
+    pub fn with_inverse_bind(mut self, inverse_bind: Mat4) -> Joint {
+        self.inverse_bind = inverse_bind;
+        self
+    }
+}
+
+/// Local-space TRS pose for every joint in a [`Skeleton`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pose {
+    /// Local translation per joint.
+    pub local_t: Vec<Vec3>,
+    /// Local rotation per joint.
+    pub local_r: Vec<Quat>,
+    /// Local scale per joint.
+    pub local_s: Vec<Vec3>,
+}
+
+impl Pose {
+    /// Blends from `self` (`t = 0`) to `other` (`t = 1`) using linear interpolation for
+    /// translation/scale and shortest-arc spherical linear interpolation for rotation.
+    pub fn blend(&self, other: &Pose, t: f32) -> Pose {
+        let alpha = t.clamp(0.0, 1.0);
+        let n = self
+            .local_t
+            .len()
+            .min(other.local_t.len())
+            .min(self.local_r.len())
+            .min(other.local_r.len())
+            .min(self.local_s.len())
+            .min(other.local_s.len());
+
+        let mut local_t = Vec::with_capacity(n);
+        let mut local_r = Vec::with_capacity(n);
+        let mut local_s = Vec::with_capacity(n);
+
+        for i in 0..n {
+            local_t.push(self.local_t[i].lerp(other.local_t[i], alpha));
+            local_r.push(self.local_r[i].slerp(other.local_r[i], alpha).normalize());
+            local_s.push(self.local_s[i].lerp(other.local_s[i], alpha));
+        }
+
+        Pose {
+            local_t,
+            local_r,
+            local_s,
+        }
+    }
+}
+
+/// Hierarchical joint rig capable of evaluating world, skinning, and socket matrices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skeleton {
+    /// Joints belonging to this skeleton.
+    pub joints: Vec<Joint>,
+}
+
+impl Skeleton {
+    /// Creates a skeleton from a list of joints.
+    #[inline]
+    pub fn new(joints: Vec<Joint>) -> Skeleton {
+        Skeleton { joints }
+    }
+
+    /// Recomputes every joint's `inverse_bind` matrix from the skeleton's rest pose.
+    pub fn compute_inverse_binds(&mut self) {
+        let rest = self.rest_pose();
+        let worlds = self.world_matrices(&rest);
+        for (i, joint) in self.joints.iter_mut().enumerate() {
+            joint.inverse_bind = worlds[i].try_inverse().unwrap_or(Mat4::IDENTITY);
+        }
+    }
+
+    /// Builds a [`Pose`] initialized to every joint's rest TRS transform.
+    pub fn rest_pose(&self) -> Pose {
+        let n = self.joints.len();
+        let mut local_t = Vec::with_capacity(n);
+        let mut local_r = Vec::with_capacity(n);
+        let mut local_s = Vec::with_capacity(n);
+        for j in self.joints.iter() {
+            local_t.push(j.rest_t);
+            local_r.push(j.rest_r);
+            local_s.push(j.rest_s);
+        }
+        Pose {
+            local_t,
+            local_r,
+            local_s,
+        }
+    }
+
+    /// Finds the index of the first joint with the given `name`.
+    pub fn find_joint(&self, name: &str) -> Option<usize> {
+        self.joints.iter().position(|j| j.name == name)
+    }
+
+    /// Evaluates model-space world transform matrices for every joint in `pose`.
+    ///
+    /// Supports arbitrary joint ordering (children may appear before parents).
+    pub fn world_matrices(&self, pose: &Pose) -> Vec<Mat4> {
+        let n = self.joints.len();
+        let mut locals = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = if i < pose.local_t.len() {
+                pose.local_t[i]
+            } else {
+                self.joints[i].rest_t
+            };
+            let r = if i < pose.local_r.len() {
+                pose.local_r[i].normalize()
+            } else {
+                self.joints[i].rest_r.normalize()
+            };
+            let s = if i < pose.local_s.len() {
+                pose.local_s[i]
+            } else {
+                self.joints[i].rest_s
+            };
+            locals.push(Mat4::from_scale_rotation_translation(s, r, t));
+        }
+
+        let mut world = vec![Mat4::IDENTITY; n];
+        // 0 = unvisited, 1 = visiting (cycle guard), 2 = computed
+        let mut state = vec![0u8; n];
+
+        for i in 0..n {
+            resolve_joint_world(i, &self.joints, &locals, &mut world, &mut state);
+        }
+
+        world
+    }
+
+    /// Evaluates skinning palette matrices `world[i] * joints[i].inverse_bind` for `pose`.
+    pub fn skin_matrices(&self, pose: &Pose) -> Vec<Mat4> {
+        let worlds = self.world_matrices(pose);
+        let mut skin = Vec::with_capacity(worlds.len());
+        for (i, w) in worlds.into_iter().enumerate() {
+            skin.push(w * self.joints[i].inverse_bind);
+        }
+        skin
+    }
+
+    /// Evaluates the world/model-space attachment matrix `world[joint] * local_offset`
+    /// for equipment sockets (e.g. rifles, welding torches, backpacks).
+    pub fn socket_matrix(&self, pose: &Pose, joint: usize, local_offset: Mat4) -> Mat4 {
+        let n = self.joints.len();
+        if joint >= n {
+            return local_offset;
+        }
+        let mut acc = local_offset;
+        let mut curr = Some(joint);
+        let mut steps = 0usize;
+        while let Some(idx) = curr {
+            if idx >= n || steps > n {
+                break;
+            }
+            let t = if idx < pose.local_t.len() {
+                pose.local_t[idx]
+            } else {
+                self.joints[idx].rest_t
+            };
+            let r = if idx < pose.local_r.len() {
+                pose.local_r[idx].normalize()
+            } else {
+                self.joints[idx].rest_r.normalize()
+            };
+            let s = if idx < pose.local_s.len() {
+                pose.local_s[idx]
+            } else {
+                self.joints[idx].rest_s
+            };
+            let local = Mat4::from_scale_rotation_translation(s, r, t);
+            acc = local * acc;
+            curr = self.joints[idx].parent;
+            steps += 1;
+        }
+        acc
+    }
+}
+
+fn resolve_joint_world(
+    idx: usize,
+    joints: &[Joint],
+    locals: &[Mat4],
+    world: &mut [Mat4],
+    state: &mut [u8],
+) -> Mat4 {
+    if state[idx] == 2 {
+        return world[idx];
+    }
+    if state[idx] == 1 {
+        return Mat4::IDENTITY;
+    }
+    state[idx] = 1;
+    let m = match joints[idx].parent {
+        Some(parent) if parent < joints.len() => {
+            resolve_joint_world(parent, joints, locals, world, state) * locals[idx]
+        }
+        _ => locals[idx],
+    };
+    world[idx] = m;
+    state[idx] = 2;
+    m
+}
+
+/// Keyframe interpolation mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AnimInterp {
+    /// Hold the previous keyframe's value until the next timestamp.
+    Step,
+    /// Linearly interpolate (LERP for `Vec3`, shortest-arc SLERP for `Quat`).
+    Linear,
+}
+
+/// Keyframed `math::Vec3` channel (translation or scale).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackVec3 {
+    /// Monotonically non-decreasing keyframe timestamps in seconds.
+    pub times: Vec<f32>,
+    /// Keyframe values corresponding to `times`.
+    pub values: Vec<Vec3>,
+    /// Interpolation mode between adjacent keyframes.
+    pub interp: AnimInterp,
+}
+
+impl TrackVec3 {
+    /// Creates a new `Vec3` keyframe track.
+    pub fn new(times: Vec<f32>, values: Vec<Vec3>, interp: AnimInterp) -> TrackVec3 {
+        TrackVec3 {
+            times,
+            values,
+            interp,
+        }
+    }
+
+    /// Samples the track at `time` seconds, returning `None` if empty.
+    pub fn sample(&self, time: f32) -> Option<Vec3> {
+        let len = self.times.len().min(self.values.len());
+        if len == 0 {
+            return None;
+        }
+        if len == 1 || time <= self.times[0] {
+            return Some(self.values[0]);
+        }
+        if time >= self.times[len - 1] {
+            return Some(self.values[len - 1]);
+        }
+        let k = find_keyframe_interval(&self.times[..len], time);
+        match self.interp {
+            AnimInterp::Step => Some(self.values[k]),
+            AnimInterp::Linear => {
+                let dt = self.times[k + 1] - self.times[k];
+                let alpha = if dt > 1e-8 {
+                    (time - self.times[k]) / dt
+                } else {
+                    0.0
+                };
+                Some(self.values[k].lerp(self.values[k + 1], alpha))
+            }
+        }
+    }
+}
+
+/// Keyframed `math::Quat` rotation channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackQuat {
+    /// Monotonically non-decreasing keyframe timestamps in seconds.
+    pub times: Vec<f32>,
+    /// Keyframe rotation values corresponding to `times`.
+    pub values: Vec<Quat>,
+    /// Interpolation mode between adjacent keyframes.
+    pub interp: AnimInterp,
+}
+
+impl TrackQuat {
+    /// Creates a new `Quat` keyframe track.
+    pub fn new(times: Vec<f32>, values: Vec<Quat>, interp: AnimInterp) -> TrackQuat {
+        TrackQuat {
+            times,
+            values,
+            interp,
+        }
+    }
+
+    /// Samples the track at `time` seconds, returning `None` if empty.
+    pub fn sample(&self, time: f32) -> Option<Quat> {
+        let len = self.times.len().min(self.values.len());
+        if len == 0 {
+            return None;
+        }
+        if len == 1 || time <= self.times[0] {
+            return Some(self.values[0].normalize());
+        }
+        if time >= self.times[len - 1] {
+            return Some(self.values[len - 1].normalize());
+        }
+        let k = find_keyframe_interval(&self.times[..len], time);
+        match self.interp {
+            AnimInterp::Step => Some(self.values[k].normalize()),
+            AnimInterp::Linear => {
+                let dt = self.times[k + 1] - self.times[k];
+                let alpha = if dt > 1e-8 {
+                    (time - self.times[k]) / dt
+                } else {
+                    0.0
+                };
+                Some(self.values[k].slerp(self.values[k + 1], alpha).normalize())
+            }
+        }
+    }
+}
+
+/// Per-joint animation channels inside an [`AnimClip3d`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointTrack {
+    /// Target joint index in [`Skeleton::joints`].
+    pub joint: usize,
+    /// Optional local translation track.
+    pub translation: Option<TrackVec3>,
+    /// Optional local rotation track.
+    pub rotation: Option<TrackQuat>,
+    /// Optional local scale track.
+    pub scale: Option<TrackVec3>,
+}
+
+impl JointTrack {
+    /// Creates an empty track targeting `joint`.
+    #[inline]
+    pub fn new(joint: usize) -> JointTrack {
+        JointTrack {
+            joint,
+            translation: None,
+            rotation: None,
+            scale: None,
+        }
+    }
+
+    /// Attaches a translation channel.
+    #[inline]
+    pub fn with_translation(mut self, track: TrackVec3) -> JointTrack {
+        self.translation = Some(track);
+        self
+    }
+
+    /// Attaches a rotation channel.
+    #[inline]
+    pub fn with_rotation(mut self, track: TrackQuat) -> JointTrack {
+        self.rotation = Some(track);
+        self
+    }
+
+    /// Attaches a scale channel.
+    #[inline]
+    pub fn with_scale(mut self, track: TrackVec3) -> JointTrack {
+        self.scale = Some(track);
+        self
+    }
+}
+
+/// 3D skeletal keyframe animation clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimClip3d {
+    /// Clip name (e.g. `"walk"`, `"shoot"`, `"scuttle"`).
+    pub name: String,
+    /// Total clip duration in seconds.
+    pub duration: f32,
+    /// Whether playback wraps modulo `duration` (`true`) or clamps (`false`).
+    pub looping: bool,
+    /// Per-joint animation tracks.
+    pub tracks: Vec<JointTrack>,
+}
+
+impl AnimClip3d {
+    /// Creates an empty animation clip.
+    pub fn new(name: &str, duration: f32, looping: bool) -> AnimClip3d {
+        AnimClip3d {
+            name: name.to_string(),
+            duration: duration.max(0.0),
+            looping,
+            tracks: Vec::new(),
+        }
+    }
+
+    /// Appends a joint track to this clip.
+    #[inline]
+    pub fn with_track(mut self, track: JointTrack) -> AnimClip3d {
+        self.tracks.push(track);
+        self
+    }
+
+    /// Evaluates the clip at `time` seconds against `skeleton`, starting from
+    /// `skeleton.rest_pose()`.
+    pub fn sample(&self, skeleton: &Skeleton, time: f32) -> Pose {
+        let mut pose = skeleton.rest_pose();
+        let t = if self.duration <= 0.0 {
+            0.0
+        } else if self.looping {
+            let m = time % self.duration;
+            if m < 0.0 { m + self.duration } else { m }
+        } else {
+            time.clamp(0.0, self.duration)
+        };
+
+        let joint_count = skeleton.joints.len();
+        for track in self.tracks.iter() {
+            if track.joint >= joint_count {
+                continue;
+            }
+            if let Some(tr) = &track.translation {
+                if let Some(v) = tr.sample(t) {
+                    pose.local_t[track.joint] = v;
+                }
+            }
+            if let Some(rot) = &track.rotation {
+                if let Some(q) = rot.sample(t) {
+                    pose.local_r[track.joint] = q;
+                }
+            }
+            if let Some(sc) = &track.scale {
+                if let Some(v) = sc.sample(t) {
+                    pose.local_s[track.joint] = v;
+                }
+            }
+        }
+        pose
+    }
+}
+
+fn find_keyframe_interval(times: &[f32], time: f32) -> usize {
+    let mut lo = 0usize;
+    let mut hi = times.len() - 1;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if times[mid] <= time {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
+    use math::{Mat4, Quat, Vec3, vec3};
+
+    use super::{AnimClip3d, AnimInterp, Joint, JointTrack, Skeleton, TrackQuat, TrackVec3};
+
+    fn make_arm_skeleton() -> Skeleton {
+        let mut skel = Skeleton::new(
+            vec![
+            Joint::new("root", None, vec3(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            Joint::new(
+                "upper_arm",
+                Some(0),
+                vec3(0.0, 1.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            ),
+            Joint::new(
+                "hand",
+                Some(1),
+                vec3(1.0, 0.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            ),
+        ],
+        );
+        skel.compute_inverse_binds();
+        skel
+    }
+
+    #[test]
+    fn rest_pose_skin_matrices_are_identity() {
+        let skel = make_arm_skeleton();
+        assert_eq!(skel.find_joint("hand"), Some(2));
+        assert_eq!(skel.find_joint("missing"), None);
+
+        let rest = skel.rest_pose();
+        let skin = skel.skin_matrices(&rest);
+        for m in skin.iter() {
+            assert!(m.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+        }
+    }
+
+    #[test]
+    fn hierarchical_skinning_and_socket_attachment() {
+        let skel = make_arm_skeleton();
+        let mut pose = skel.rest_pose();
+        // Rotate upper_arm +90 deg around Z: hand at local (1, 0, 0) moves to (0, 1, 0) above
+        // upper_arm (0, 2, 0) => (0, 3, 0)
+        pose.local_r[1] = Quat::from_rotation_z(FRAC_PI_2);
+
+        let worlds = skel.world_matrices(&pose);
+        let hand_pos = worlds[2].transform_point3(Vec3::ZERO);
+        assert!(hand_pos.abs_diff_eq(vec3(0.0, 3.0, 0.0), 1e-5));
+
+        // Bind-pose point at hand origin (1, 2, 0) skinned by joint 2 must move to (0, 3, 0)
+        let skin = skel.skin_matrices(&pose);
+        let skinned_pt = skin[2].transform_point3(vec3(1.0, 2.0, 0.0));
+        assert!(skinned_pt.abs_diff_eq(vec3(0.0, 3.0, 0.0), 1e-5));
+
+        // Rifle muzzle offset +0.5 along hand local +X now points along +Y => (0, 3.5, 0)
+        let rifle_offset = Mat4::from_translation(vec3(0.5, 0.0, 0.0));
+        let socket = skel.socket_matrix(&pose, 2, rifle_offset);
+        assert!(
+            socket
+                .transform_point3(Vec3::ZERO)
+                .abs_diff_eq(vec3(0.0, 3.5, 0.0), 1e-5)
+        );
+    }
+
+    #[test]
+    fn clip_sampling_and_pose_blending() {
+        let skel = make_arm_skeleton();
+        let clip = AnimClip3d::new("raise", 1.0, true).with_track(
+            JointTrack::new(0)
+                .with_translation(TrackVec3::new(
+                    vec![0.0, 1.0],
+                    vec![vec3(0.0, 1.0, 0.0), vec3(0.0, 3.0, 0.0)],
+                    AnimInterp::Linear,
+                ))
+                .with_rotation(TrackQuat::new(
+                    vec![0.0, 1.0],
+                    vec![Quat::IDENTITY, Quat::from_rotation_y(FRAC_PI_2)],
+                    AnimInterp::Linear,
+                )),
+        );
+
+        // Looping wrap at t = 1.5 => 0.5
+        let mid = clip.sample(&skel, 1.5);
+        assert!(mid.local_t[0].abs_diff_eq(vec3(0.0, 2.0, 0.0), 1e-5));
+        assert!(
+            mid.local_r[0].abs_diff_eq(Quat::from_rotation_y(FRAC_PI_2 * 0.5), 1e-5)
+        );
+
+        let rest = skel.rest_pose();
+        let blended = rest.blend(&mid, 0.5);
+        assert!(blended.local_t[0].abs_diff_eq(vec3(0.0, 1.5, 0.0), 1e-5));
+        assert!(blended
+            .local_r[0]
+            .abs_diff_eq(Quat::from_rotation_y(FRAC_PI_2 * 0.25), 1e-5));
+    }
+
+    #[test]
+    fn step_interpolation_and_non_topological_joint_order() {
+        // Child joint at index 0 referencing parent at index 1
+        let mut skel = Skeleton::new(
+            vec![
+            Joint::new(
+                "child",
+                Some(1),
+                vec3(0.0, 2.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            ),
+            Joint::new("parent", None, vec3(3.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        ],
+        );
+        skel.compute_inverse_binds();
+
+        let rest = skel.rest_pose();
+        let worlds = skel.world_matrices(&rest);
+        assert!(
+            worlds[0]
+                .transform_point3(Vec3::ZERO)
+                .abs_diff_eq(vec3(3.0, 2.0, 0.0), 1e-5)
+        );
+
+        let step_clip = AnimClip3d::new("snap", 1.0, false).with_track(
+            JointTrack::new(1).with_translation(TrackVec3::new(
+                vec![0.0, 0.5, 1.0],
+                vec![
+                    vec3(0.0, 0.0, 0.0),
+                    vec3(5.0, 0.0, 0.0),
+                    vec3(10.0, 0.0, 0.0),
+                ],
+                AnimInterp::Step,
+            )),
+        );
+        let p_before = step_clip.sample(&skel, 0.49);
+        assert!(p_before.local_t[1].abs_diff_eq(vec3(0.0, 0.0, 0.0), 1e-5));
+        let p_after = step_clip.sample(&skel, 0.51);
+        assert!(p_after.local_t[1].abs_diff_eq(vec3(5.0, 0.0, 0.0), 1e-5));
+        let p_clamped = step_clip.sample(&skel, 5.0);
+        assert!(p_clamped.local_t[1].abs_diff_eq(vec3(10.0, 0.0, 0.0), 1e-5));
+    }
+}

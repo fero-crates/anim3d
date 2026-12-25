@@ -1,0 +1,49 @@
+//! Pure-Fero 3D geometry, tactical cameras, frustum culling, skeletal animation,
+//! and Vertex Animation Texture (VAT) baking.
+//!
+//! All camera projections and frustum extractors use right-handed coordinates with
+//! `[0, 1]` clip-space depth (WebGPU / Direct3D 12 / Metal / Vulkan).
+//!
+//! # Overview
+//!
+//! - **Bounds**: [`Aabb`], [`BoundingSphere`], and 6-plane [`Frustum`] visibility culling.
+//! - **Camera**: [`Camera3d`] and [`CameraMode`] with tactical perspective/orthographic presets and
+//!   screen-to-ray ground plane picking.
+//! - **Mesh**: [`Vertex3d`], [`SkinnedVertex3d`], [`MeshData`], [`SkinnedMeshData`], normal/tangent
+//!   computation, and procedural hard-surface primitives.
+//! - **Skeleton**: Hierarchical [`Skeleton`], [`Joint`], [`Pose`] blending, keyframe [`AnimClip3d`]
+//!   sampling, skinning palettes, and weapon/tool socket matrices.
+//! - **VAT**: [`VatBake`] CPU skinning baker producing `RGBA32F` position/normal textures for
+//!   single-draw-call instanced crowd animation.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use anim3d::{Camera3d, MeshData};
+//! use math::Vec3;
+//!
+//! let mut mesh = MeshData::box_mesh(2.0, 2.0, 2.0);
+//! mesh.compute_tangents();
+//! let bounds = mesh.aabb();
+//!
+//! let cam = Camera3d::tactical_perspective(Vec3::ZERO, 20.0);
+//! let frustum = cam.frustum(16.0 / 9.0);
+//! assert!(frustum.intersects_aabb(bounds));
+//! ```
+
+#![deny(missing_docs)]
+
+mod bounds;
+mod camera;
+mod mesh;
+mod skeleton;
+mod vat;
+
+pub use bounds::{Aabb, BoundingSphere, Frustum};
+pub use camera::{Camera3d, CameraMode};
+pub use mesh::{
+    MeshData, SkinnedMeshData, SkinnedVertex3d, Vertex3d, bevel_box, box_mesh, capsule, cylinder,
+    octagonal_turret_base, plane_grid, uv_sphere,
+};
+pub use skeleton::{AnimClip3d, AnimInterp, Joint, JointTrack, Pose, Skeleton, TrackQuat, TrackVec3};
+pub use vat::{VatBake, skin_mesh_cpu, skin_vertex};

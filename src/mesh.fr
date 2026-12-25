@@ -1,0 +1,1224 @@
+//! 3D mesh vertex layouts, normal/tangent generation, and procedural hard-surface primitives.
+
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+use math::{Mat3, Mat4, Vec2, Vec3};
+
+use crate::bounds::Aabb;
+
+/// Standard rigid 3D mesh vertex (`#[repr(C)]`, 64 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Vertex3d {
+    /// Local-space 3D position `[x, y, z]`.
+    pub pos: [f32; 3],
+    /// Unit surface normal `[nx, ny, nz]`.
+    pub normal: [f32; 3],
+    /// Orthogonalized unit tangent `[tx, ty, tz, handedness]` (`handedness` is `+1.0` or `-1.0`).
+    pub tangent: [f32; 4],
+    /// Texture coordinates `[u, v]`.
+    pub uv: [f32; 2],
+    /// Linear RGBA vertex color / tint `[r, g, b, a]`.
+    pub color: [f32; 4],
+}
+
+impl Default for Vertex3d {
+    #[inline]
+    fn default() -> Vertex3d {
+        Vertex3d {
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
+
+impl Vertex3d {
+    /// Creates a vertex with white color and default `+X` tangent.
+    #[inline]
+    pub const fn new(pos: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Vertex3d {
+        Vertex3d {
+            pos,
+            normal,
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Skeletal-skinned 3D mesh vertex (`#[repr(C)]`, 88 bytes, zero padding).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SkinnedVertex3d {
+    /// Bind-pose 3D position `[x, y, z]`.
+    pub pos: [f32; 3],
+    /// Bind-pose unit surface normal `[nx, ny, nz]`.
+    pub normal: [f32; 3],
+    /// Bind-pose orthogonalized unit tangent `[tx, ty, tz, handedness]`.
+    pub tangent: [f32; 4],
+    /// Texture coordinates `[u, v]`.
+    pub uv: [f32; 2],
+    /// Linear RGBA vertex color `[r, g, b, a]`.
+    pub color: [f32; 4],
+    /// Up to 4 influencing skeleton joint indices.
+    pub joints: [u16; 4],
+    /// Corresponding blend weights (typically summing to `1.0`).
+    pub weights: [f32; 4],
+}
+
+impl Default for SkinnedVertex3d {
+    #[inline]
+    fn default() -> SkinnedVertex3d {
+        SkinnedVertex3d {
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            joints: [0, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl SkinnedVertex3d {
+    /// Extends a rigid [`Vertex3d`] with joint indices and blend weights.
+    #[inline]
+    pub const fn from_vertex(v: Vertex3d, joints: [u16; 4], weights: [f32; 4]) -> SkinnedVertex3d {
+        SkinnedVertex3d {
+            pos: v.pos,
+            normal: v.normal,
+            tangent: v.tangent,
+            uv: v.uv,
+            color: v.color,
+            joints,
+            weights,
+        }
+    }
+
+    /// Drops skinning attributes and returns the underlying [`Vertex3d`].
+    #[inline]
+    pub const fn to_vertex(&self) -> Vertex3d {
+        Vertex3d {
+            pos: self.pos,
+            normal: self.normal,
+            tangent: self.tangent,
+            uv: self.uv,
+            color: self.color,
+        }
+    }
+}
+
+/// Indexed 3D triangle mesh using [`Vertex3d`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshData {
+    /// Vertex buffer.
+    pub vertices: Vec<Vertex3d>,
+    /// Triangle index buffer (`3 * triangle_count` indices, CCW front faces).
+    pub indices: Vec<u32>,
+}
+
+impl MeshData {
+    /// Creates an empty mesh.
+    #[inline]
+    pub fn new() -> MeshData {
+        MeshData {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    /// Creates an empty mesh with preallocated vertex and index capacity.
+    #[inline]
+    pub fn with_capacity(vertices: usize, indices: usize) -> MeshData {
+        MeshData {
+            vertices: Vec::with_capacity(vertices),
+            indices: Vec::with_capacity(indices),
+        }
+    }
+
+    /// Views the vertex buffer as raw bytes for zero-copy GPU uploads.
+    #[inline]
+    pub fn vertex_bytes(&self) -> &[u8] {
+        let ptr = self.vertices.as_ptr() as *const u8;
+        let len = self.vertices.len() * std::mem::size_of::<Vertex3d>();
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    /// Views the index buffer as raw bytes for zero-copy GPU uploads.
+    #[inline]
+    pub fn index_bytes(&self) -> &[u8] {
+        math::slice_as_bytes(&self.indices)
+    }
+
+    /// Rebuilds the mesh with unshared per-triangle vertices and crisp flat face normals.
+    pub fn compute_flat_normals(&mut self) {
+        let tri_count = self.indices.len() / 3;
+        let mut new_verts = Vec::with_capacity(tri_count * 3);
+        let mut new_indices = Vec::with_capacity(tri_count * 3);
+
+        for t in 0..tri_count {
+            let i0 = self.indices[t * 3] as usize;
+            let i1 = self.indices[t * 3 + 1] as usize;
+            let i2 = self.indices[t * 3 + 2] as usize;
+            if i0 >= self.vertices.len() || i1 >= self.vertices.len() || i2 >= self.vertices.len() {
+                continue;
+            }
+            let mut v0 = self.vertices[i0];
+            let mut v1 = self.vertices[i1];
+            let mut v2 = self.vertices[i2];
+
+            let p0 = Vec3::from_array(v0.pos);
+            let p1 = Vec3::from_array(v1.pos);
+            let p2 = Vec3::from_array(v2.pos);
+            let n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(Vec3::Y);
+            let n_arr = n.to_array();
+            v0.normal = n_arr;
+            v1.normal = n_arr;
+            v2.normal = n_arr;
+
+            let base = new_verts.len() as u32;
+            new_verts.push(v0);
+            new_verts.push(v1);
+            new_verts.push(v2);
+            new_indices.push(base);
+            new_indices.push(base + 1);
+            new_indices.push(base + 2);
+        }
+
+        self.vertices = new_verts;
+        self.indices = new_indices;
+    }
+
+    /// Computes area-weighted smooth vertex normals across shared indices.
+    pub fn compute_smooth_normals(&mut self) {
+        let n = self.vertices.len();
+        let mut accum = vec![Vec3::ZERO; n];
+
+        let tri_count = self.indices.len() / 3;
+        for t in 0..tri_count {
+            let i0 = self.indices[t * 3] as usize;
+            let i1 = self.indices[t * 3 + 1] as usize;
+            let i2 = self.indices[t * 3 + 2] as usize;
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let p0 = Vec3::from_array(self.vertices[i0].pos);
+            let p1 = Vec3::from_array(self.vertices[i1].pos);
+            let p2 = Vec3::from_array(self.vertices[i2].pos);
+            let face_n = (p1 - p0).cross(p2 - p0);
+            accum[i0] += face_n;
+            accum[i1] += face_n;
+            accum[i2] += face_n;
+        }
+
+        for i in 0..n {
+            let normal = accum[i].try_normalize().unwrap_or(Vec3::Y);
+            self.vertices[i].normal = normal.to_array();
+        }
+    }
+
+    /// Computes Lengyel / Mikk-style Gram-Schmidt orthogonalized tangents and handedness (`±1.0`).
+    ///
+    /// For each vertex, `bitangent = tangent[3] * normal.cross(tangent.xyz)`.
+    pub fn compute_tangents(&mut self) {
+        let n = self.vertices.len();
+        let mut tan1 = vec![Vec3::ZERO; n];
+        let mut tan2 = vec![Vec3::ZERO; n];
+
+        let tri_count = self.indices.len() / 3;
+        for t in 0..tri_count {
+            let i0 = self.indices[t * 3] as usize;
+            let i1 = self.indices[t * 3 + 1] as usize;
+            let i2 = self.indices[t * 3 + 2] as usize;
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+
+            let p0 = Vec3::from_array(self.vertices[i0].pos);
+            let p1 = Vec3::from_array(self.vertices[i1].pos);
+            let p2 = Vec3::from_array(self.vertices[i2].pos);
+
+            let uv0 = Vec2::from_array(self.vertices[i0].uv);
+            let uv1 = Vec2::from_array(self.vertices[i1].uv);
+            let uv2 = Vec2::from_array(self.vertices[i2].uv);
+
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let du1 = uv1.x - uv0.x;
+            let dv1 = uv1.y - uv0.y;
+            let du2 = uv2.x - uv0.x;
+            let dv2 = uv2.y - uv0.y;
+
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() > 1e-12 {
+                let inv_det = 1.0 / det;
+                let sdir = (e1 * dv2 - e2 * dv1) * inv_det;
+                let tdir = (e2 * du1 - e1 * du2) * inv_det;
+                tan1[i0] += sdir;
+                tan1[i1] += sdir;
+                tan1[i2] += sdir;
+                tan2[i0] += tdir;
+                tan2[i1] += tdir;
+                tan2[i2] += tdir;
+            }
+        }
+
+        for i in 0..n {
+            let normal = Vec3::from_array(self.vertices[i].normal)
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            let t = tan1[i];
+            let ortho = t - normal * normal.dot(t);
+            let (tangent, handedness) = if ortho.length_squared() > 1e-12 {
+                let unit_t = ortho.normalize();
+                let h = if normal.cross(t).dot(tan2[i]) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                (unit_t, h)
+            } else {
+                (normal.any_orthonormal_vector(), 1.0)
+            };
+            self.vertices[i].tangent = [tangent.x, tangent.y, tangent.z, handedness];
+        }
+    }
+
+    /// Transforms all vertex positions, normals (via inverse-transpose), and tangents by `m`.
+    ///
+    /// If `m` has a negative determinant (mirror reflection), triangle winding and tangent
+    /// handedness are flipped to keep outward-facing CCW faces consistent.
+    pub fn transform(&mut self, m: Mat4) {
+        let linear = Mat3::from_mat4(m);
+        let det = linear.determinant();
+        let normal_mat = linear.try_inverse().map_or(linear, |inv| inv.transpose());
+        let flip_sign = if det < 0.0 { -1.0 } else { 1.0 };
+
+        for v in self.vertices.iter_mut() {
+            let p = m.transform_point3(Vec3::from_array(v.pos));
+            let n = (normal_mat * Vec3::from_array(v.normal))
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            let t_raw = linear * Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            let t_ortho = t_raw - n * n.dot(t_raw);
+            let t = t_ortho
+                .try_normalize()
+                .unwrap_or_else(|| n.any_orthonormal_vector());
+
+            v.pos = p.to_array();
+            v.normal = n.to_array();
+            v.tangent = [t.x, t.y, t.z, v.tangent[3] * flip_sign];
+        }
+
+        if det < 0.0 {
+            let tri_count = self.indices.len() / 3;
+            for t in 0..tri_count {
+                self.indices.swap(t * 3 + 1, t * 3 + 2);
+            }
+        }
+    }
+
+    /// Multiplies every vertex color component-wise by RGBA tint `c`.
+    pub fn tint(&mut self, c: [f32; 4]) {
+        for v in self.vertices.iter_mut() {
+            v.color[0] *= c[0];
+            v.color[1] *= c[1];
+            v.color[2] *= c[2];
+            v.color[3] *= c[3];
+        }
+    }
+
+    /// Appends another mesh into `self`, offsetting appended indices automatically.
+    pub fn append(&mut self, other: &MeshData) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.reserve(other.indices.len());
+        for &idx in other.indices.iter() {
+            self.indices.push(base + idx);
+        }
+    }
+
+    /// Computes the tight axis-aligned bounding box of all vertices.
+    pub fn aabb(&self) -> Aabb {
+        let mut bounds = Aabb::EMPTY;
+        for v in self.vertices.iter() {
+            bounds.expand(Vec3::from_array(v.pos));
+        }
+        bounds
+    }
+
+    /// Generates an axis-aligned box centered at the origin with dimensions `(sx, sy, sz)`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use anim3d::MeshData;
+    ///
+    /// let cube = MeshData::box_mesh(2.0, 2.0, 2.0);
+    /// assert_eq!(cube.indices.len(), 36);
+    /// ```
+    pub fn box_mesh(sx: f32, sy: f32, sz: f32) -> MeshData {
+        box_mesh(sx, sy, sz)
+    }
+
+    /// Generates a chamfered hard-surface box centered at the origin with dimensions `(sx, sy, sz)`
+    /// and `45°` edge/corner bevel width `bevel`.
+    ///
+    /// Falls back to [`MeshData::box_mesh`] if `bevel <= 1e-6`.
+    pub fn bevel_box(sx: f32, sy: f32, sz: f32, bevel: f32) -> MeshData {
+        bevel_box(sx, sy, sz, bevel)
+    }
+
+    /// Generates a Y-axis cylinder or truncated cone centered at the origin (`y ∈ [-h/2, +h/2]`)
+    /// with bottom radius `r_bot`, top radius `r_top`, height `h`, and radial segments `segs`.
+    pub fn cylinder(r_bot: f32, r_top: f32, h: f32, segs: u32) -> MeshData {
+        cylinder(r_bot, r_top, h, segs)
+    }
+
+    /// Generates a Y-axis capsule centered at the origin with hemisphere radius `r`, cylindrical
+    /// mid-section height `h` (total height `h + 2 * r`), and radial segments `segs`.
+    pub fn capsule(r: f32, h: f32, segs: u32) -> MeshData {
+        capsule(r, h, segs)
+    }
+
+    /// Generates a UV sphere centered at the origin with radius `r`, latitude `stacks`, and
+    /// longitude `slices`.
+    pub fn uv_sphere(r: f32, stacks: u32, slices: u32) -> MeshData {
+        uv_sphere(r, stacks, slices)
+    }
+
+    /// Generates a subdivided XZ plane grid at `y = 0` centered at the origin with width `w` (X),
+    /// depth `d` (Z), and cell counts `(seg_x, seg_z)`.
+    pub fn plane_grid(w: f32, d: f32, seg_x: u32, seg_z: u32) -> MeshData {
+        plane_grid(w, d, seg_x, seg_z)
+    }
+
+    /// Generates a flat-faceted sci-fi armored octagonal turret base centered along Y
+    /// (`y ∈ [-h/2, +h/2]`) with base outer radius `r` and total height `h`.
+    pub fn octagonal_turret_base(r: f32, h: f32) -> MeshData {
+        octagonal_turret_base(r, h)
+    }
+}
+
+/// Indexed 3D triangle mesh using [`SkinnedVertex3d`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkinnedMeshData {
+    /// Skinned vertex buffer.
+    pub vertices: Vec<SkinnedVertex3d>,
+    /// Triangle index buffer (`3 * triangle_count` indices, CCW front faces).
+    pub indices: Vec<u32>,
+}
+
+impl SkinnedMeshData {
+    /// Creates an empty skinned mesh.
+    #[inline]
+    pub fn new() -> SkinnedMeshData {
+        SkinnedMeshData {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    /// Converts a rigid [`MeshData`] into a [`SkinnedMeshData`] bound uniformly to
+    /// `joints`/`weights`.
+    pub fn from_mesh(mesh: MeshData, joints: [u16; 4], weights: [f32; 4]) -> SkinnedMeshData {
+        let vertices = mesh
+            .vertices
+            .into_iter()
+            .map(|v| SkinnedVertex3d::from_vertex(v, joints, weights))
+            .collect();
+        SkinnedMeshData {
+            vertices,
+            indices: mesh.indices,
+        }
+    }
+
+    /// Views the skinned vertex buffer as raw bytes for zero-copy GPU uploads.
+    #[inline]
+    pub fn vertex_bytes(&self) -> &[u8] {
+        let ptr = self.vertices.as_ptr() as *const u8;
+        let len = self.vertices.len() * std::mem::size_of::<SkinnedVertex3d>();
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    /// Views the index buffer as raw bytes for zero-copy GPU uploads.
+    #[inline]
+    pub fn index_bytes(&self) -> &[u8] {
+        math::slice_as_bytes(&self.indices)
+    }
+
+    /// Appends another skinned mesh into `self`, offsetting indices automatically.
+    pub fn append(&mut self, other: &SkinnedMeshData) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.reserve(other.indices.len());
+        for &idx in other.indices.iter() {
+            self.indices.push(base + idx);
+        }
+    }
+
+    /// Computes the bind-pose axis-aligned bounding box of all vertices.
+    pub fn aabb(&self) -> Aabb {
+        let mut bounds = Aabb::EMPTY;
+        for v in self.vertices.iter() {
+            bounds.expand(Vec3::from_array(v.pos));
+        }
+        bounds
+    }
+}
+
+fn push_quad(mesh: &mut MeshData, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, normal: Vec3) {
+    let base = mesh.vertices.len() as u32;
+    let n = normal.to_array();
+    mesh.vertices
+        .push(Vertex3d::new(p0.to_array(), n, [0.0, 1.0]));
+    mesh.vertices
+        .push(Vertex3d::new(p1.to_array(), n, [1.0, 1.0]));
+    mesh.vertices
+        .push(Vertex3d::new(p2.to_array(), n, [1.0, 0.0]));
+    mesh.vertices
+        .push(Vertex3d::new(p3.to_array(), n, [0.0, 0.0]));
+    mesh.indices.push(base);
+    mesh.indices.push(base + 1);
+    mesh.indices.push(base + 2);
+    mesh.indices.push(base);
+    mesh.indices.push(base + 2);
+    mesh.indices.push(base + 3);
+}
+
+fn push_oriented_quad(mesh: &mut MeshData, a: Vec3, b: Vec3, c: Vec3, d: Vec3, outward_hint: Vec3) {
+    let n_raw = (b - a).cross(c - a);
+    if n_raw.dot(outward_hint) >= 0.0 {
+        let n = n_raw
+            .try_normalize()
+            .unwrap_or_else(|| outward_hint.normalize());
+        push_quad(mesh, a, b, c, d, n);
+    } else {
+        let n = (-n_raw)
+            .try_normalize()
+            .unwrap_or_else(|| outward_hint.normalize());
+        push_quad(mesh, a, d, c, b, n);
+    }
+}
+
+fn push_oriented_tri(mesh: &mut MeshData, a: Vec3, b: Vec3, c: Vec3, outward_hint: Vec3) {
+    let base = mesh.vertices.len() as u32;
+    let n_raw = (b - a).cross(c - a);
+    let (v0, v1, v2, n) = if n_raw.dot(outward_hint) >= 0.0 {
+        (
+            a,
+            b,
+            c,
+            n_raw
+                .try_normalize()
+                .unwrap_or_else(|| outward_hint.normalize()),
+        )
+    } else {
+        (
+            a,
+            c,
+            b,
+            (-n_raw)
+                .try_normalize()
+                .unwrap_or_else(|| outward_hint.normalize()),
+        )
+    };
+    let n_arr = n.to_array();
+    mesh.vertices
+        .push(Vertex3d::new(v0.to_array(), n_arr, [0.0, 0.0]));
+    mesh.vertices
+        .push(Vertex3d::new(v1.to_array(), n_arr, [1.0, 0.0]));
+    mesh.vertices
+        .push(Vertex3d::new(v2.to_array(), n_arr, [0.5, 1.0]));
+    mesh.indices.push(base);
+    mesh.indices.push(base + 1);
+    mesh.indices.push(base + 2);
+}
+
+/// Generates an axis-aligned box centered at the origin with dimensions `(sx, sy, sz)`.
+pub fn box_mesh(sx: f32, sy: f32, sz: f32) -> MeshData {
+    let hx = sx * 0.5;
+    let hy = sy * 0.5;
+    let hz = sz * 0.5;
+
+    let mut mesh = MeshData::with_capacity(24, 36);
+    // +Z front
+    push_quad(
+        &mut mesh,
+        Vec3::new(-hx, -hy, hz),
+        Vec3::new(hx, -hy, hz),
+        Vec3::new(hx, hy, hz),
+        Vec3::new(-hx, hy, hz),
+        Vec3::Z,
+    );
+    // -Z back
+    push_quad(
+        &mut mesh,
+        Vec3::new(hx, -hy, -hz),
+        Vec3::new(-hx, -hy, -hz),
+        Vec3::new(-hx, hy, -hz),
+        Vec3::new(hx, hy, -hz),
+        Vec3::NEG_Z,
+    );
+    // +X right
+    push_quad(
+        &mut mesh,
+        Vec3::new(hx, -hy, hz),
+        Vec3::new(hx, -hy, -hz),
+        Vec3::new(hx, hy, -hz),
+        Vec3::new(hx, hy, hz),
+        Vec3::X,
+    );
+    // -X left
+    push_quad(
+        &mut mesh,
+        Vec3::new(-hx, -hy, -hz),
+        Vec3::new(-hx, -hy, hz),
+        Vec3::new(-hx, hy, hz),
+        Vec3::new(-hx, hy, -hz),
+        Vec3::NEG_X,
+    );
+    // +Y top
+    push_quad(
+        &mut mesh,
+        Vec3::new(-hx, hy, hz),
+        Vec3::new(hx, hy, hz),
+        Vec3::new(hx, hy, -hz),
+        Vec3::new(-hx, hy, -hz),
+        Vec3::Y,
+    );
+    // -Y bottom
+    push_quad(
+        &mut mesh,
+        Vec3::new(-hx, -hy, -hz),
+        Vec3::new(hx, -hy, -hz),
+        Vec3::new(hx, -hy, hz),
+        Vec3::new(-hx, -hy, hz),
+        Vec3::NEG_Y,
+    );
+
+    mesh.compute_tangents();
+    mesh
+}
+
+/// Generates a chamfered hard-surface box centered at the origin with dimensions `(sx, sy, sz)`
+/// and `45°` edge/corner bevel width `bevel`.
+///
+/// Falls back to [`box_mesh`] if `bevel <= 1e-6`.
+pub fn bevel_box(sx: f32, sy: f32, sz: f32, bevel: f32) -> MeshData {
+    if bevel <= 1e-6 {
+        return box_mesh(sx, sy, sz);
+    }
+
+    let hx = sx * 0.5;
+    let hy = sy * 0.5;
+    let hz = sz * 0.5;
+    let b = bevel.min(hx * 0.49).min(hy * 0.49).min(hz * 0.49);
+    let ix = hx - b;
+    let iy = hy - b;
+    let iz = hz - b;
+
+    let mut mesh = MeshData::with_capacity(96, 132);
+
+    // 6 main inset faces
+    push_quad(
+        &mut mesh,
+        Vec3::new(-ix, -iy, hz),
+        Vec3::new(ix, -iy, hz),
+        Vec3::new(ix, iy, hz),
+        Vec3::new(-ix, iy, hz),
+        Vec3::Z,
+    );
+    push_quad(
+        &mut mesh,
+        Vec3::new(ix, -iy, -hz),
+        Vec3::new(-ix, -iy, -hz),
+        Vec3::new(-ix, iy, -hz),
+        Vec3::new(ix, iy, -hz),
+        Vec3::NEG_Z,
+    );
+    push_quad(
+        &mut mesh,
+        Vec3::new(hx, -iy, iz),
+        Vec3::new(hx, -iy, -iz),
+        Vec3::new(hx, iy, -iz),
+        Vec3::new(hx, iy, iz),
+        Vec3::X,
+    );
+    push_quad(
+        &mut mesh,
+        Vec3::new(-hx, -iy, -iz),
+        Vec3::new(-hx, -iy, iz),
+        Vec3::new(-hx, iy, iz),
+        Vec3::new(-hx, iy, -iz),
+        Vec3::NEG_X,
+    );
+    push_quad(
+        &mut mesh,
+        Vec3::new(-ix, hy, iz),
+        Vec3::new(ix, hy, iz),
+        Vec3::new(ix, hy, -iz),
+        Vec3::new(-ix, hy, -iz),
+        Vec3::Y,
+    );
+    push_quad(
+        &mut mesh,
+        Vec3::new(-ix, -hy, -iz),
+        Vec3::new(ix, -hy, -iz),
+        Vec3::new(ix, -hy, iz),
+        Vec3::new(-ix, -hy, iz),
+        Vec3::NEG_Y,
+    );
+
+    // 4 bevel quads running along X (connecting +/-Y and +/-Z)
+    for &sy_s in [-1.0f32, 1.0].iter() {
+        for &sz_s in [-1.0f32, 1.0].iter() {
+            let p0 = Vec3::new(-ix, sy_s * iy, sz_s * hz);
+            let p1 = Vec3::new(ix, sy_s * iy, sz_s * hz);
+            let p2 = Vec3::new(ix, sy_s * hy, sz_s * iz);
+            let p3 = Vec3::new(-ix, sy_s * hy, sz_s * iz);
+            push_oriented_quad(&mut mesh, p0, p1, p2, p3, Vec3::new(0.0, sy_s, sz_s));
+        }
+    }
+
+    // 4 bevel quads running along Y (connecting +/-X and +/-Z)
+    for &sx_s in [-1.0f32, 1.0].iter() {
+        for &sz_s in [-1.0f32, 1.0].iter() {
+            let p0 = Vec3::new(sx_s * ix, -iy, sz_s * hz);
+            let p1 = Vec3::new(sx_s * hx, -iy, sz_s * iz);
+            let p2 = Vec3::new(sx_s * hx, iy, sz_s * iz);
+            let p3 = Vec3::new(sx_s * ix, iy, sz_s * hz);
+            push_oriented_quad(&mut mesh, p0, p1, p2, p3, Vec3::new(sx_s, 0.0, sz_s));
+        }
+    }
+
+    // 4 bevel quads running along Z (connecting +/-X and +/-Y)
+    for &sx_s in [-1.0f32, 1.0].iter() {
+        for &sy_s in [-1.0f32, 1.0].iter() {
+            let p0 = Vec3::new(sx_s * hx, sy_s * iy, -iz);
+            let p1 = Vec3::new(sx_s * hx, sy_s * iy, iz);
+            let p2 = Vec3::new(sx_s * ix, sy_s * hy, iz);
+            let p3 = Vec3::new(sx_s * ix, sy_s * hy, -iz);
+            push_oriented_quad(&mut mesh, p0, p1, p2, p3, Vec3::new(sx_s, sy_s, 0.0));
+        }
+    }
+
+    // 8 triangular corner chamfers
+    for &sx_s in [-1.0f32, 1.0].iter() {
+        for &sy_s in [-1.0f32, 1.0].iter() {
+            for &sz_s in [-1.0f32, 1.0].iter() {
+                let px = Vec3::new(sx_s * hx, sy_s * iy, sz_s * iz);
+                let py = Vec3::new(sx_s * ix, sy_s * hy, sz_s * iz);
+                let pz = Vec3::new(sx_s * ix, sy_s * iy, sz_s * hz);
+                push_oriented_tri(&mut mesh, px, py, pz, Vec3::new(sx_s, sy_s, sz_s));
+            }
+        }
+    }
+
+    mesh.compute_tangents();
+    mesh
+}
+
+/// Generates a Y-axis cylinder or truncated cone centered at the origin (`y ∈ [-h/2, +h/2]`)
+/// with bottom radius `r_bot`, top radius `r_top`, height `h`, and radial segments `segs`.
+pub fn cylinder(r_bot: f32, r_top: f32, h: f32, segs: u32) -> MeshData {
+    let segs = segs.max(3);
+    let half_h = h * 0.5;
+    let slope_y = r_bot - r_top;
+
+    let mut mesh = MeshData::new();
+
+    // Side wall
+    let side_base = mesh.vertices.len() as u32;
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let theta = u * TAU;
+        let c = theta.cos();
+        let s = -theta.sin();
+        let n = Vec3::new(c * h, slope_y, s * h)
+            .try_normalize()
+            .unwrap_or_else(|| Vec3::new(c, 0.0, s));
+        let n_arr = n.to_array();
+
+        mesh.vertices.push(Vertex3d::new(
+            [r_bot * c, -half_h, r_bot * s],
+            n_arr,
+            [u, 1.0],
+        ));
+        mesh.vertices.push(Vertex3d::new(
+            [r_top * c, half_h, r_top * s],
+            n_arr,
+            [u, 0.0],
+        ));
+    }
+    for i in 0..segs {
+        let a = side_base + i * 2;
+        let b = a + 2;
+        let c = a + 3;
+        let d = a + 1;
+        mesh.indices.push(a);
+        mesh.indices.push(b);
+        mesh.indices.push(c);
+        mesh.indices.push(a);
+        mesh.indices.push(c);
+        mesh.indices.push(d);
+    }
+
+    // Top cap (+Y)
+    if r_top > 1e-6 {
+        let center_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex3d::new(
+            [0.0, half_h, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.5],
+        ));
+        for i in 0..=segs {
+            let theta = (i as f32 / segs as f32) * TAU;
+            let c = theta.cos();
+            let s = -theta.sin();
+            mesh.vertices.push(Vertex3d::new(
+                [r_top * c, half_h, r_top * s],
+                [0.0, 1.0, 0.0],
+                [0.5 + 0.5 * c, 0.5 + 0.5 * s],
+            ));
+        }
+        for i in 0..segs {
+            mesh.indices.push(center_idx);
+            mesh.indices.push(center_idx + 1 + i);
+            mesh.indices.push(center_idx + 2 + i);
+        }
+    }
+
+    // Bottom cap (-Y)
+    if r_bot > 1e-6 {
+        let center_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex3d::new(
+            [0.0, -half_h, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.5, 0.5],
+        ));
+        for i in 0..=segs {
+            let theta = (i as f32 / segs as f32) * TAU;
+            let c = theta.cos();
+            let s = -theta.sin();
+            mesh.vertices.push(Vertex3d::new(
+                [r_bot * c, -half_h, r_bot * s],
+                [0.0, -1.0, 0.0],
+                [0.5 + 0.5 * c, 0.5 - 0.5 * s],
+            ));
+        }
+        for i in 0..segs {
+            mesh.indices.push(center_idx);
+            mesh.indices.push(center_idx + 2 + i);
+            mesh.indices.push(center_idx + 1 + i);
+        }
+    }
+
+    mesh.compute_tangents();
+    mesh
+}
+
+/// Generates a Y-axis capsule centered at the origin with hemisphere radius `r`, cylindrical
+/// mid-section height `h` (total height `h + 2 * r`), and radial segments `segs`.
+pub fn capsule(r: f32, h: f32, segs: u32) -> MeshData {
+    let slices = segs.max(4);
+    let hemi_rings = (slices / 4).max(2);
+    let half_h = (h * 0.5).max(0.0);
+    let total_h = (h + 2.0 * r).max(1e-6);
+
+    // Build profile rings from north pole (+Y) to south pole (-Y): (ring_radius, y, ny, nr)
+    let mut rings: Vec<(f32, f32, f32, f32)> = Vec::new();
+
+    // Top hemisphere: phi in [0, PI/2]
+    for i in 0..=hemi_rings {
+        let phi = (i as f32 / hemi_rings as f32) * FRAC_PI_2;
+        let sp = phi.sin();
+        let cp = phi.cos();
+        rings.push((r * sp, half_h + r * cp, cp, sp));
+    }
+
+    // Bottom hemisphere: phi in [PI/2, PI]
+    for i in 0..=hemi_rings {
+        let phi = FRAC_PI_2 + (i as f32 / hemi_rings as f32) * FRAC_PI_2;
+        let sp = phi.sin();
+        let cp = phi.cos();
+        rings.push((r * sp, -half_h + r * cp, cp, sp));
+    }
+
+    let ring_count = rings.len() as u32;
+    let stride = slices + 1;
+    let mut mesh = MeshData::with_capacity((ring_count * stride) as usize, 0);
+
+    for &(ring_r, y, ny, nr) in rings.iter() {
+        let v_coord = (half_h + r - y) / total_h;
+        for j in 0..=slices {
+            let u_coord = j as f32 / slices as f32;
+            let theta = u_coord * TAU;
+            let c = theta.cos();
+            let s = -theta.sin();
+            let pos = [ring_r * c, y, ring_r * s];
+            let norm = Vec3::new(nr * c, ny, nr * s)
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            mesh.vertices
+                .push(Vertex3d::new(pos, norm.to_array(), [u_coord, v_coord]));
+        }
+    }
+
+    for i in 0..(ring_count - 1) {
+        let is_top_cap = i == 0;
+        let is_bot_cap = i == ring_count - 2;
+        for j in 0..slices {
+            let v00 = i * stride + j;
+            let v10 = (i + 1) * stride + j;
+            let v11 = v10 + 1;
+            let v01 = v00 + 1;
+            if !is_bot_cap {
+                mesh.indices.push(v00);
+                mesh.indices.push(v10);
+                mesh.indices.push(v11);
+            }
+            if !is_top_cap {
+                mesh.indices.push(v00);
+                mesh.indices.push(v11);
+                mesh.indices.push(v01);
+            }
+        }
+    }
+
+    mesh.compute_tangents();
+    mesh
+}
+
+/// Generates a UV sphere centered at the origin with radius `r`, latitude `stacks`, and
+/// longitude `slices`.
+pub fn uv_sphere(r: f32, stacks: u32, slices: u32) -> MeshData {
+    let stacks = stacks.max(2);
+    let slices = slices.max(3);
+    let stride = slices + 1;
+
+    let mut mesh = MeshData::with_capacity(
+        ((stacks + 1) * stride) as usize,
+        (stacks * slices * 6) as usize,
+    );
+
+    for i in 0..=stacks {
+        let v_coord = i as f32 / stacks as f32;
+        let phi = v_coord * PI;
+        let sp = phi.sin();
+        let cp = phi.cos();
+        for j in 0..=slices {
+            let u_coord = j as f32 / slices as f32;
+            let theta = u_coord * TAU;
+            let c = theta.cos();
+            let s = -theta.sin();
+            let nx = sp * c;
+            let ny = cp;
+            let nz = sp * s;
+            mesh.vertices.push(Vertex3d::new(
+                [r * nx, r * ny, r * nz],
+                [nx, ny, nz],
+                [u_coord, v_coord],
+            ));
+        }
+    }
+
+    for i in 0..stacks {
+        let is_top = i == 0;
+        let is_bot = i == stacks - 1;
+        for j in 0..slices {
+            let v00 = i * stride + j;
+            let v10 = (i + 1) * stride + j;
+            let v11 = v10 + 1;
+            let v01 = v00 + 1;
+            if !is_bot {
+                mesh.indices.push(v00);
+                mesh.indices.push(v10);
+                mesh.indices.push(v11);
+            }
+            if !is_top {
+                mesh.indices.push(v00);
+                mesh.indices.push(v11);
+                mesh.indices.push(v01);
+            }
+        }
+    }
+
+    mesh.compute_tangents();
+    mesh
+}
+
+/// Generates a subdivided XZ plane grid at `y = 0` centered at the origin with width `w` (X),
+/// depth `d` (Z), and cell counts `(seg_x, seg_z)`.
+pub fn plane_grid(w: f32, d: f32, seg_x: u32, seg_z: u32) -> MeshData {
+    let seg_x = seg_x.max(1);
+    let seg_z = seg_z.max(1);
+    let stride = seg_x + 1;
+
+    let mut mesh = MeshData::with_capacity(
+        ((seg_x + 1) * (seg_z + 1)) as usize,
+        (seg_x * seg_z * 6) as usize,
+    );
+
+    for iz in 0..=seg_z {
+        let vz = iz as f32 / seg_z as f32;
+        let z = (vz - 0.5) * d;
+        for ix in 0..=seg_x {
+            let ux = ix as f32 / seg_x as f32;
+            let x = (ux - 0.5) * w;
+            let mut vert = Vertex3d::new([x, 0.0, z], [0.0, 1.0, 0.0], [ux, vz]);
+            vert.tangent = [1.0, 0.0, 0.0, 1.0];
+            mesh.vertices.push(vert);
+        }
+    }
+
+    for iz in 0..seg_z {
+        for ix in 0..seg_x {
+            let v00 = iz * stride + ix;
+            let v01 = (iz + 1) * stride + ix;
+            let v10 = v00 + 1;
+            let v11 = v01 + 1;
+            mesh.indices.push(v00);
+            mesh.indices.push(v01);
+            mesh.indices.push(v11);
+            mesh.indices.push(v00);
+            mesh.indices.push(v11);
+            mesh.indices.push(v10);
+        }
+    }
+
+    mesh
+}
+
+/// Generates a flat-faceted sci-fi armored octagonal turret base centered along Y
+/// (`y ∈ [-h/2, +h/2]`) with base outer radius `r` and total height `h`.
+///
+/// Composed of a flared armored octagonal plinth and a chamfered upper mounting collar with
+/// crisp per-face normals and orthogonalized tangents.
+pub fn octagonal_turret_base(r: f32, h: f32) -> MeshData {
+    let sides = 8u32;
+    let half_h = h * 0.5;
+    let y0 = -half_h;
+    let y1 = -half_h + h * 0.68;
+    let y2 = half_h;
+
+    let r0 = r;
+    let r1 = r * 0.84;
+    let r2 = r * 0.68;
+
+    let mut mesh = MeshData::new();
+
+    // Rotate by PI/8 so flat armor plates face cardinal +/-X and +/-Z axes
+    let angle_offset = PI / 8.0;
+    let ring_point = |rad: f32, y: f32, i: u32| -> Vec3 {
+        let theta = angle_offset + (i as f32 / sides as f32) * TAU;
+        Vec3::new(rad * theta.cos(), y, -rad * theta.sin())
+    };
+
+    // Lower flared armor wall + upper chamfered collar
+    for i in 0..sides {
+        let next = (i + 1) % sides;
+        let b0 = ring_point(r0, y0, i);
+        let b1 = ring_point(r0, y0, next);
+        let m0 = ring_point(r1, y1, i);
+        let m1 = ring_point(r1, y1, next);
+        let t0 = ring_point(r2, y2, i);
+        let t1 = ring_point(r2, y2, next);
+
+        let mid_dir = ((b0 + b1) * 0.5).xz();
+        let hint_lower = Vec3::new(mid_dir.x, 0.25, mid_dir.y);
+        push_oriented_quad(&mut mesh, b0, b1, m1, m0, hint_lower);
+
+        let hint_upper = Vec3::new(mid_dir.x, 0.75, mid_dir.y);
+        push_oriented_quad(&mut mesh, m0, m1, t1, t0, hint_upper);
+    }
+
+    // Top mounting deck (+Y)
+    let top_center = mesh.vertices.len() as u32;
+    mesh.vertices
+        .push(Vertex3d::new([0.0, y2, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5]));
+    for i in 0..=sides {
+        let p = ring_point(r2, y2, i % sides);
+        let uv = [
+            0.5 + 0.5 * (p.x / r.max(1e-6)),
+            0.5 + 0.5 * (p.z / r.max(1e-6)),
+        ];
+        mesh.vertices
+            .push(Vertex3d::new(p.to_array(), [0.0, 1.0, 0.0], uv));
+    }
+    for i in 0..sides {
+        mesh.indices.push(top_center);
+        mesh.indices.push(top_center + 1 + i);
+        mesh.indices.push(top_center + 2 + i);
+    }
+
+    // Bottom base plate (-Y)
+    let bot_center = mesh.vertices.len() as u32;
+    mesh.vertices
+        .push(Vertex3d::new([0.0, y0, 0.0], [0.0, -1.0, 0.0], [0.5, 0.5]));
+    for i in 0..=sides {
+        let p = ring_point(r0, y0, i % sides);
+        let uv = [
+            0.5 + 0.5 * (p.x / r.max(1e-6)),
+            0.5 - 0.5 * (p.z / r.max(1e-6)),
+        ];
+        mesh.vertices
+            .push(Vertex3d::new(p.to_array(), [0.0, -1.0, 0.0], uv));
+    }
+    for i in 0..sides {
+        mesh.indices.push(bot_center);
+        mesh.indices.push(bot_center + 2 + i);
+        mesh.indices.push(bot_center + 1 + i);
+    }
+
+    mesh.compute_tangents();
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use math::{Mat4, Vec3, vec3};
+
+    use super::{
+        MeshData, SkinnedVertex3d, Vertex3d, bevel_box, box_mesh, capsule, cylinder,
+        octagonal_turret_base, plane_grid, uv_sphere,
+    };
+
+    fn assert_valid_mesh(mesh: &MeshData) {
+        assert!(!mesh.vertices.is_empty());
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+        for &idx in mesh.indices.iter() {
+            assert!((idx as usize) < mesh.vertices.len());
+        }
+        for v in mesh.vertices.iter() {
+            let n = Vec3::from_array(v.normal);
+            let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            assert!(
+                (n.length() - 1.0).abs() < 1e-3,
+                "non-unit normal: {:?}",
+                v.normal
+            );
+            assert!(
+                (t.length() - 1.0).abs() < 1e-3,
+                "non-unit tangent: {:?}",
+                v.tangent
+            );
+            assert!(
+                n.dot(t).abs() < 1e-3,
+                "tangent not orthogonal to normal: dot={}",
+                n.dot(t)
+            );
+            assert!(
+                (v.tangent[3].abs() - 1.0).abs() < 1e-5,
+                "invalid tangent handedness: {}",
+                v.tangent[3]
+            );
+        }
+    }
+
+    fn assert_outward_winding_convex(mesh: &MeshData) {
+        let tri_count = mesh.indices.len() / 3;
+        for t in 0..tri_count {
+            let p0 = Vec3::from_array(mesh.vertices[mesh.indices[t * 3] as usize].pos);
+            let p1 = Vec3::from_array(mesh.vertices[mesh.indices[t * 3 + 1] as usize].pos);
+            let p2 = Vec3::from_array(mesh.vertices[mesh.indices[t * 3 + 2] as usize].pos);
+            let face_n = (p1 - p0).cross(p2 - p0);
+            if face_n.length_squared() < 1e-10 {
+                continue;
+            }
+            let centroid = (p0 + p1 + p2) / 3.0;
+            assert!(
+                face_n.dot(centroid) > 0.0,
+                "inward triangle detected at centroid {:?}, face_n {:?}",
+                centroid,
+                face_n
+            );
+        }
+    }
+
+    #[test]
+    fn vertex_sizes_match_gpu_layout() {
+        assert_eq!(std::mem::size_of::<Vertex3d>(), 64);
+        assert_eq!(std::mem::size_of::<SkinnedVertex3d>(), 88);
+    }
+
+    #[test]
+    fn all_procedural_primitives_valid_and_outward() {
+        let b = box_mesh(2.0, 3.0, 4.0);
+        assert_valid_mesh(&b);
+        assert_outward_winding_convex(&b);
+        let bb = b.aabb();
+        assert!(bb.min.abs_diff_eq(vec3(-1.0, -1.5, -2.0), 1e-5));
+        assert!(bb.max.abs_diff_eq(vec3(1.0, 1.5, 2.0), 1e-5));
+
+        let bev = bevel_box(2.0, 2.0, 2.0, 0.2);
+        assert_valid_mesh(&bev);
+        assert_outward_winding_convex(&bev);
+        assert_eq!(bev.indices.len() / 3, 44);
+
+        let cyl = cylinder(1.2, 0.8, 2.5, 16);
+        assert_valid_mesh(&cyl);
+        assert_outward_winding_convex(&cyl);
+
+        let cap = capsule(0.5, 1.5, 16);
+        assert_valid_mesh(&cap);
+        assert_outward_winding_convex(&cap);
+        let cap_bb = cap.aabb();
+        assert!((cap_bb.max.y - 1.25).abs() < 1e-4);
+        assert!((cap_bb.min.y + 1.25).abs() < 1e-4);
+
+        let sph = uv_sphere(1.5, 10, 16);
+        assert_valid_mesh(&sph);
+        assert_outward_winding_convex(&sph);
+
+        let grid = plane_grid(10.0, 8.0, 4, 3);
+        assert_valid_mesh(&grid);
+        assert_eq!(grid.indices.len() / 3, 24);
+        let grid_bb = grid.aabb();
+        assert!(grid_bb.min.abs_diff_eq(vec3(-5.0, 0.0, -4.0), 1e-5));
+        assert!(grid_bb.max.abs_diff_eq(vec3(5.0, 0.0, 4.0), 1e-5));
+
+        let turret = octagonal_turret_base(2.0, 1.5);
+        assert_valid_mesh(&turret);
+        assert_outward_winding_convex(&turret);
+        let t_bb = turret.aabb();
+        assert!((t_bb.max.y - 0.75).abs() < 1e-4);
+        assert!((t_bb.min.y + 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mesh_normals_transform_tint_and_append() {
+        let mut sphere = uv_sphere(1.0, 8, 12);
+        sphere.compute_smooth_normals();
+        sphere.compute_tangents();
+        assert_valid_mesh(&sphere);
+
+        let mut flat = box_mesh(1.0, 1.0, 1.0);
+        flat.compute_flat_normals();
+        flat.compute_tangents();
+        assert_eq!(flat.vertices.len(), 36);
+        assert_valid_mesh(&flat);
+
+        let mut combined = box_mesh(1.0, 1.0, 1.0);
+        combined.tint([0.5, 0.25, 0.75, 1.0]);
+        assert!((combined.vertices[0].color[0] - 0.5).abs() < 1e-6);
+
+        let mut upper = box_mesh(1.0, 1.0, 1.0);
+        upper.transform(Mat4::from_translation(vec3(0.0, 2.0, 0.0)));
+        combined.append(&upper);
+        let bounds = combined.aabb();
+        assert!(bounds.min.abs_diff_eq(vec3(-0.5, -0.5, -0.5), 1e-5));
+        assert!(bounds.max.abs_diff_eq(vec3(0.5, 2.5, 0.5), 1e-5));
+
+        // Non-uniform scale + mirror preserves valid normals and outward winding
+        let mut mirrored = box_mesh(2.0, 2.0, 2.0);
+        mirrored.transform(Mat4::from_scale(vec3(-1.0, 2.0, 1.0)));
+        assert_valid_mesh(&mirrored);
+        assert_outward_winding_convex(&mirrored);
+    }
+}

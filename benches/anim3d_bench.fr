@@ -1,0 +1,86 @@
+use std::{
+    bench::{Bencher, black_box},
+    f32::consts::FRAC_PI_4,
+};
+
+use anim3d::{
+    AnimClip3d, AnimInterp, Joint, JointTrack, MeshData, Skeleton, SkinnedMeshData, TrackQuat,
+    VatBake, skin_mesh_cpu,
+};
+use math::{Quat, Vec3, vec3};
+
+fn make_rig() -> (Skeleton, SkinnedMeshData, AnimClip3d) {
+    let mut joints = Vec::with_capacity(16);
+    joints.push(Joint::new(
+        "root",
+        None,
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ONE,
+    ));
+    for i in 1..16usize {
+        joints.push(Joint::new(
+            &format!("bone_{}", i),
+            Some(i - 1),
+            vec3(0.0, 0.25, 0.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ));
+    }
+    let mut skel = Skeleton::new(joints);
+    skel.compute_inverse_binds();
+
+    let sphere = MeshData::uv_sphere(1.0, 12, 16);
+    let mut skinned = SkinnedMeshData::from_mesh(sphere, [0, 4, 8, 12], [0.4, 0.3, 0.2, 0.1]);
+    for (idx, v) in skinned.vertices.iter_mut().enumerate() {
+        let j0 = (idx % 16) as u16;
+        let j1 = ((idx + 1) % 16) as u16;
+        v.joints = [j0, j1, 0, 0];
+        v.weights = [0.65, 0.35, 0.0, 0.0];
+    }
+
+    let mut clip = AnimClip3d::new("idle", 1.0, true);
+    for j in 1..16usize {
+        clip = clip.with_track(JointTrack::new(j).with_rotation(TrackQuat::new(
+            vec![0.0, 0.5, 1.0],
+            vec![
+                Quat::IDENTITY,
+                Quat::from_rotation_z(FRAC_PI_4 * 0.25),
+                Quat::IDENTITY,
+            ],
+            AnimInterp::Linear,
+        )));
+    }
+    (skel, skinned, clip)
+}
+
+#[bench]
+fn skeleton_skin_matrices_16_joints(b: &mut Bencher) {
+    let (skel, _mesh, clip) = make_rig();
+    b.iter(|| {
+        let pose = clip.sample(&skel, black_box(0.35));
+        let mats = skel.skin_matrices(&pose);
+        black_box(mats.len())
+    });
+}
+
+#[bench]
+fn skin_mesh_cpu_uv_sphere(b: &mut Bencher) {
+    let (skel, mesh, clip) = make_rig();
+    let pose = clip.sample(&skel, 0.35);
+    let mats = skel.skin_matrices(&pose);
+    b.set_bytes(mesh.vertex_bytes().len() as u64);
+    b.iter(|| {
+        let posed = skin_mesh_cpu(black_box(&mesh), black_box(&mats));
+        black_box(posed.vertices.len())
+    });
+}
+
+#[bench]
+fn vat_bake_30_frames(b: &mut Bencher) {
+    let (skel, mesh, clip) = make_rig();
+    b.iter(|| {
+        let vat = VatBake::bake(black_box(&mesh), &skel, &clip, 30);
+        black_box(vat.pos_rgba32f.len())
+    });
+}

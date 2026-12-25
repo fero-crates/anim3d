@@ -1,0 +1,115 @@
+//! End-to-end showcase of procedural hard-surface mesh construction, skeletal rigging,
+//! muzzle socket evaluation, Vertex Animation Texture (VAT) baking, and tactical camera culling.
+
+use std::f32::consts::FRAC_PI_2;
+
+use anim3d::{
+    AnimClip3d, AnimInterp, Camera3d, Joint, JointTrack, MeshData, Skeleton, SkinnedMeshData,
+    TrackQuat, VatBake,
+};
+use math::{Mat4, Quat, Vec3, vec3};
+
+fn main() {
+    // 1. Assemble a procedural armored turret from hard-surface primitives
+    let mut base = MeshData::octagonal_turret_base(1.4, 0.9);
+    base.transform(Mat4::from_translation(vec3(0.0, 0.45, 0.0)));
+
+    let mut head = MeshData::bevel_box(1.0, 0.65, 1.2, 0.1);
+    head.transform(Mat4::from_translation(vec3(0.0, 1.2, 0.0)));
+
+    let mut barrel = MeshData::cylinder(0.12, 0.1, 1.4, 12);
+    barrel
+        .transform(Mat4::from_translation(vec3(0.0, 1.25, 1.1)) * Mat4::from_rotation_x(FRAC_PI_2));
+
+    let mut skinned = SkinnedMeshData::from_mesh(base, [0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    skinned.append(&SkinnedMeshData::from_mesh(
+        head,
+        [1, 0, 0, 0],
+        [1.0, 0.0, 0.0, 0.0],
+    ));
+    skinned.append(&SkinnedMeshData::from_mesh(
+        barrel,
+        [2, 0, 0, 0],
+        [1.0, 0.0, 0.0, 0.0],
+    ));
+
+    // 2. Define a 3-joint hierarchy and compute inverse bind matrices
+    let mut skeleton = Skeleton::new(
+        vec![
+        Joint::new("plinth", None, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+        Joint::new(
+            "turret_head",
+            Some(0),
+            vec3(0.0, 0.9, 0.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ),
+        Joint::new(
+            "gun_mount",
+            Some(1),
+            vec3(0.0, 0.35, 0.6),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ),
+    ],
+    );
+    skeleton.compute_inverse_binds();
+
+    // 3. Author a looping patrol sweep animation
+    let patrol = AnimClip3d::new("patrol", 2.0, true).with_track(JointTrack::new(1).with_rotation(
+        TrackQuat::new(
+            vec![0.0, 1.0, 2.0],
+            vec![
+                Quat::from_rotation_y(-0.6),
+                Quat::from_rotation_y(0.6),
+                Quat::from_rotation_y(-0.6),
+            ],
+            AnimInterp::Linear,
+        ),
+    ));
+
+    // 4. Evaluate muzzle attachment socket at t = 0.5s
+    let pose = patrol.sample(&skeleton, 0.5);
+    let muzzle_idx = skeleton.find_joint("gun_mount").unwrap();
+    let muzzle_world = skeleton.socket_matrix(
+        &pose,
+        muzzle_idx,
+        Mat4::from_translation(vec3(0.0, 0.0, 1.2)),
+    );
+    let muzzle_tip = muzzle_world.transform_point3(Vec3::ZERO);
+
+    // 5. Bake a 24-frame RGBA32F VAT for GPU-instanced defense grids
+    let vat = VatBake::bake(&skinned, &skeleton, &patrol, 24);
+
+    // 6. Cull against a 3/4 tactical perspective camera and test ground picking
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 22.0);
+    let visible = cam.frustum(16.0 / 9.0).intersects_aabb(vat.aabb);
+    let cursor_world = cam
+        .pick_ground_plane(640.0, 360.0, 1280.0, 720.0, 0.0)
+        .unwrap();
+
+    println!(
+        "Tactical turret rig: {} vertices, {} triangles, visible={}",
+        skinned.vertices.len(),
+        skinned.indices.len() / 3,
+        visible,
+    );
+    println!(
+        "Muzzle socket @ 0.5s: ({:.2}, {:.2}, {:.2})",
+        muzzle_tip.x, muzzle_tip.y, muzzle_tip.z,
+    );
+    println!(
+        "VAT baked: {}x{} RGBA32F ({} bytes pos, {} bytes norm), AABB size ({:.2}, {:.2}, {:.2})",
+        vat.vertex_count,
+        vat.frame_count,
+        vat.pos_bytes().len(),
+        vat.norm_bytes().len(),
+        vat.aabb.size().x,
+        vat.aabb.size().y,
+        vat.aabb.size().z,
+    );
+    println!(
+        "Screen center ground pick: ({:.2}, {:.2}, {:.2})",
+        cursor_world.x, cursor_world.y, cursor_world.z,
+    );
+}

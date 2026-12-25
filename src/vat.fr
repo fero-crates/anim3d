@@ -1,0 +1,300 @@
+//! Vertex Animation Texture (VAT) CPU skinning baker for single-draw-call GPU instanced crowds.
+
+use math::{Mat3, Mat4, Vec3};
+
+use crate::{
+    bounds::Aabb,
+    mesh::{MeshData, SkinnedMeshData, SkinnedVertex3d, Vertex3d},
+    skeleton::{AnimClip3d, Skeleton},
+};
+
+/// Baked Vertex Animation Texture (VAT) storing CPU-skinned positions and normals across
+/// animation frames in `RGBA32F` row-major layout (`width = vertex_count`, `height = frame_count`).
+///
+/// Each texel `(vertex, frame)` lives at float offset `(frame * vertex_count + vertex) * 4`:
+/// - `pos_rgba32f`: `[px, py, pz, 1.0]`
+/// - `norm_rgba32f`: `[nx, ny, nz, 0.0]`
+#[derive(Clone, Debug, PartialEq)]
+pub struct VatBake {
+    /// Number of vertices per frame (texture width).
+    pub vertex_count: u32,
+    /// Number of baked animation frames (texture height).
+    pub frame_count: u32,
+    /// Playback frame rate corresponding to the baked clip duration.
+    pub fps: f32,
+    /// Packed `RGBA32F` world/model-space vertex positions (`vertex_count * frame_count * 4`
+    /// floats).
+    pub pos_rgba32f: Vec<f32>,
+    /// Packed `RGBA32F` unit vertex normals (`vertex_count * frame_count * 4` floats).
+    pub norm_rgba32f: Vec<f32>,
+    /// Conservative bounding box covering every skinned vertex across all baked frames.
+    pub aabb: Aabb,
+}
+
+impl VatBake {
+    /// CPU-skins `mesh` with `skeleton` across `frame_count` frames of `clip`.
+    ///
+    /// For looping clips, frames sample `[0, duration)` evenly so the last frame wraps seamlessly
+    /// into frame `0`. For non-looping clips, frames span `[0, duration]` inclusively.
+    pub fn bake(
+        mesh: &SkinnedMeshData,
+        skeleton: &Skeleton,
+        clip: &AnimClip3d,
+        frame_count: u32,
+    ) -> VatBake {
+        let vertex_count = mesh.vertices.len() as u32;
+        let fc = frame_count.max(1);
+        let total_floats = (vertex_count as usize) * (fc as usize) * 4;
+
+        let mut pos_rgba32f = Vec::with_capacity(total_floats);
+        let mut norm_rgba32f = Vec::with_capacity(total_floats);
+        let mut aabb = Aabb::EMPTY;
+
+        let fps = if clip.duration > 0.0 {
+            if clip.looping {
+                fc as f32 / clip.duration
+            } else if fc > 1 {
+                (fc - 1) as f32 / clip.duration
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        for f in 0..fc {
+            let time = if clip.duration <= 0.0 {
+                0.0
+            } else if clip.looping {
+                (f as f32 / fc as f32) * clip.duration
+            } else if fc > 1 {
+                (f as f32 / (fc - 1) as f32) * clip.duration
+            } else {
+                0.0
+            };
+
+            let pose = clip.sample(skeleton, time);
+            let skin_mats = skeleton.skin_matrices(&pose);
+
+            for v in mesh.vertices.iter() {
+                let (p, n) = skin_vertex(v, &skin_mats);
+                aabb.expand(p);
+                pos_rgba32f.push(p.x);
+                pos_rgba32f.push(p.y);
+                pos_rgba32f.push(p.z);
+                pos_rgba32f.push(1.0);
+
+                norm_rgba32f.push(n.x);
+                norm_rgba32f.push(n.y);
+                norm_rgba32f.push(n.z);
+                norm_rgba32f.push(0.0);
+            }
+        }
+
+        VatBake {
+            vertex_count,
+            frame_count: fc,
+            fps,
+            pos_rgba32f,
+            norm_rgba32f,
+            aabb,
+        }
+    }
+
+    /// Convenience helper that chooses `frame_count` from `clip.duration` and target `fps`.
+    pub fn bake_at_fps(
+        mesh: &SkinnedMeshData,
+        skeleton: &Skeleton,
+        clip: &AnimClip3d,
+        fps: f32,
+    ) -> VatBake {
+        let rate = fps.max(1.0);
+        let frames = (clip.duration * rate).round().max(1.0) as u32;
+        VatBake::bake(mesh, skeleton, clip, frames)
+    }
+
+    /// Reads the baked position for `(frame, vertex)` (clamped to valid bounds).
+    pub fn sample_position(&self, frame: u32, vertex: u32) -> Vec3 {
+        if self.vertex_count == 0 || self.frame_count == 0 {
+            return Vec3::ZERO;
+        }
+        let f = frame.min(self.frame_count - 1) as usize;
+        let v = vertex.min(self.vertex_count - 1) as usize;
+        let off = (f * self.vertex_count as usize + v) * 4;
+        Vec3::new(
+            self.pos_rgba32f[off],
+            self.pos_rgba32f[off + 1],
+            self.pos_rgba32f[off + 2],
+        )
+    }
+
+    /// Reads the baked unit normal for `(frame, vertex)` (clamped to valid bounds).
+    pub fn sample_normal(&self, frame: u32, vertex: u32) -> Vec3 {
+        if self.vertex_count == 0 || self.frame_count == 0 {
+            return Vec3::Y;
+        }
+        let f = frame.min(self.frame_count - 1) as usize;
+        let v = vertex.min(self.vertex_count - 1) as usize;
+        let off = (f * self.vertex_count as usize + v) * 4;
+        Vec3::new(
+            self.norm_rgba32f[off],
+            self.norm_rgba32f[off + 1],
+            self.norm_rgba32f[off + 2],
+        )
+    }
+
+    /// Views `pos_rgba32f` as raw bytes ready for `RGBA32F` GPU texture upload.
+    #[inline]
+    pub fn pos_bytes(&self) -> &[u8] {
+        math::slice_as_bytes(&self.pos_rgba32f)
+    }
+
+    /// Views `norm_rgba32f` as raw bytes ready for `RGBA32F` GPU texture upload.
+    #[inline]
+    pub fn norm_bytes(&self) -> &[u8] {
+        math::slice_as_bytes(&self.norm_rgba32f)
+    }
+}
+
+/// Applies 4-bone Linear Blend Skinning (LBS) to a single [`SkinnedVertex3d`], returning
+/// `(skinned_position, skinned_unit_normal)`.
+pub fn skin_vertex(v: &SkinnedVertex3d, skin_matrices: &[Mat4]) -> (Vec3, Vec3) {
+    let bind_pos = Vec3::from_array(v.pos);
+    let bind_norm = Vec3::from_array(v.normal);
+
+    if skin_matrices.is_empty() {
+        return (bind_pos, bind_norm.try_normalize().unwrap_or(Vec3::Y));
+    }
+
+    let mut blended = Mat4::ZERO;
+    let mut weight_sum = 0.0f32;
+    for k in 0..4 {
+        let w = v.weights[k];
+        let j = v.joints[k] as usize;
+        if w > 0.0 && j < skin_matrices.len() {
+            blended += skin_matrices[j] * w;
+            weight_sum += w;
+        }
+    }
+
+    if weight_sum <= 1e-8 {
+        return (bind_pos, bind_norm.try_normalize().unwrap_or(Vec3::Y));
+    }
+    if (weight_sum - 1.0).abs() > 1e-5 {
+        blended *= 1.0 / weight_sum;
+    }
+
+    let pos = blended.transform_point3(bind_pos);
+    let linear = Mat3::from_mat4(blended);
+    let normal = linear
+        .try_inverse()
+        .map_or_else(|| linear * bind_norm, |inv| inv.transpose() * bind_norm)
+        .try_normalize()
+        .unwrap_or(Vec3::Y);
+    (pos, normal)
+}
+
+/// CPU-skins an entire [`SkinnedMeshData`] into a posed rigid [`MeshData`].
+pub fn skin_mesh_cpu(mesh: &SkinnedMeshData, skin_matrices: &[Mat4]) -> MeshData {
+    let mut vertices = Vec::with_capacity(mesh.vertices.len());
+    for v in mesh.vertices.iter() {
+        let (pos, normal) = skin_vertex(v, skin_matrices);
+        let mut out = Vertex3d::new(pos.to_array(), normal.to_array(), v.uv);
+        out.tangent = v.tangent;
+        out.color = v.color;
+        vertices.push(out);
+    }
+    let mut out_mesh = MeshData {
+        vertices,
+        indices: mesh.indices.clone(),
+    };
+    out_mesh.compute_tangents();
+    out_mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
+    use math::{Quat, Vec3, vec3};
+
+    use super::{VatBake, skin_mesh_cpu};
+    use crate::{
+        mesh::{SkinnedMeshData, SkinnedVertex3d, box_mesh},
+        skeleton::{AnimClip3d, AnimInterp, Joint, JointTrack, Skeleton, TrackQuat, TrackVec3},
+    };
+
+    #[test]
+    fn vat_bake_skins_across_frames_and_expands_aabb() {
+        let mut skel = Skeleton::new(
+            vec![
+            Joint::new("root", None, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+            Joint::new("tip", Some(0), vec3(0.0, 2.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        ],
+        );
+        skel.compute_inverse_binds();
+
+        let base = box_mesh(1.0, 1.0, 1.0);
+        let mut skinned = SkinnedMeshData::from_mesh(base, [0, 1, 0, 0], [0.5, 0.5, 0.0, 0.0]);
+        // Pin first vertex strictly to joint 1 at bind pos (0, 2, 0) for exact verification
+        skinned.vertices[0] = SkinnedVertex3d {
+            pos: [0.0, 2.0, 0.0],
+            normal: [1.0, 0.0, 0.0],
+            tangent: [0.0, 0.0, 1.0, 1.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            joints: [1, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+
+        let clip = AnimClip3d::new("scuttle", 1.0, false).with_track(
+            JointTrack::new(1)
+                .with_translation(TrackVec3::new(
+                    vec![0.0, 1.0],
+                    vec![vec3(0.0, 2.0, 0.0), vec3(4.0, 2.0, 0.0)],
+                    AnimInterp::Linear,
+                ))
+                .with_rotation(TrackQuat::new(
+                    vec![0.0, 1.0],
+                    vec![Quat::IDENTITY, Quat::from_rotation_y(FRAC_PI_2)],
+                    AnimInterp::Linear,
+                )),
+        );
+
+        let bake = VatBake::bake(&skinned, &skel, &clip, 5);
+        assert_eq!(bake.vertex_count, skinned.vertices.len() as u32);
+        assert_eq!(bake.frame_count, 5);
+        assert!((bake.fps - 4.0).abs() < 1e-5);
+        assert_eq!(
+            bake.pos_rgba32f.len(),
+            (bake.vertex_count * bake.frame_count * 4) as usize
+        );
+        assert_eq!(bake.norm_rgba32f.len(), bake.pos_rgba32f.len());
+        assert_eq!(bake.pos_bytes().len(), bake.pos_rgba32f.len() * 4);
+
+        // Frame 0: vertex 0 stays at (0, 2, 0), normal (1, 0, 0)
+        assert!(bake.sample_position(0, 0).abs_diff_eq(vec3(0.0, 2.0, 0.0), 1e-5));
+        assert!(bake.sample_normal(0, 0).abs_diff_eq(vec3(1.0, 0.0, 0.0), 1e-5));
+
+        // Frame 2 (t = 0.5): vertex 0 moves to (2, 2, 0)
+        assert!(bake.sample_position(2, 0).abs_diff_eq(vec3(2.0, 2.0, 0.0), 1e-5));
+
+        // Frame 4 (t = 1.0): vertex 0 moves to (4, 2, 0), normal rotated +90 deg around Y => (0, 0,
+        // -1)
+        assert!(bake.sample_position(4, 0).abs_diff_eq(vec3(4.0, 2.0, 0.0), 1e-5));
+        assert!(bake.sample_normal(4, 0).abs_diff_eq(vec3(0.0, 0.0, -1.0), 1e-5));
+
+        // AABB spans full motion of vertex 0
+        assert!(bake.aabb.contains_point(vec3(0.0, 2.0, 0.0)));
+        assert!(bake.aabb.contains_point(vec3(4.0, 2.0, 0.0)));
+
+        // CPU skinning helper produces matching vertex 0 at final frame
+        let final_pose = clip.sample(&skel, 1.0);
+        let final_skin = skel.skin_matrices(&final_pose);
+        let cpu_mesh = skin_mesh_cpu(&skinned, &final_skin);
+        assert!(
+            Vec3::from_array(cpu_mesh.vertices[0].pos)
+                .abs_diff_eq(vec3(4.0, 2.0, 0.0), 1e-5)
+        );
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "anim3d"
+version = "0.1.0"
+description = "Pure-Fero 3D procedural hard-surface meshes, bounding volumes, frustum culling, tactical cameras, skeletal animation, and vertex animation texture (VAT) baking"
+authors = ["Fero Contributors"]
+license = "MIT"
+repository = "https://github.com/fero-crates/anim3d"
+categories = ["game-development", "graphics", "rendering"]
+keywords = ["3d", "mesh", "camera", "skeleton", "vat"]
+
+[dependencies]
+math = "0.2.1"
+
+[doc]
+all-features = true

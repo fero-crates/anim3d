@@ -1,0 +1,152 @@
+//! Integration tests exercising the public `anim3d` API end-to-end.
+
+use std::f32::consts::FRAC_PI_2;
+
+use anim3d::{
+    Aabb, AnimClip3d, AnimInterp, BoundingSphere, Camera3d, CameraMode, Frustum, Joint, JointTrack,
+    MeshData, Skeleton, SkinnedMeshData, TrackQuat, TrackVec3, VatBake, bevel_box, box_mesh,
+    capsule, cylinder, octagonal_turret_base, plane_grid, skin_mesh_cpu, skin_vertex, uv_sphere,
+};
+use math::{Mat4, Quat, Vec3, vec3};
+
+#[test]
+fn mesh_data_associated_constructors_match_root_functions() {
+    assert_eq!(MeshData::box_mesh(2.0, 3.0, 4.0), box_mesh(2.0, 3.0, 4.0));
+    assert_eq!(
+        MeshData::bevel_box(2.0, 2.0, 2.0, 0.25),
+        bevel_box(2.0, 2.0, 2.0, 0.25)
+    );
+    assert_eq!(
+        MeshData::cylinder(1.0, 0.7, 2.0, 12),
+        cylinder(1.0, 0.7, 2.0, 12)
+    );
+    assert_eq!(MeshData::capsule(0.5, 1.2, 12), capsule(0.5, 1.2, 12));
+    assert_eq!(MeshData::uv_sphere(1.0, 8, 12), uv_sphere(1.0, 8, 12));
+    assert_eq!(
+        MeshData::plane_grid(12.0, 10.0, 4, 5),
+        plane_grid(12.0, 10.0, 4, 5)
+    );
+    assert_eq!(
+        MeshData::octagonal_turret_base(1.8, 1.2),
+        octagonal_turret_base(1.8, 1.2)
+    );
+}
+
+#[test]
+fn procedural_assembly_bounds_and_tactical_camera_culling() {
+    let mut turret = MeshData::octagonal_turret_base(1.5, 1.0);
+    let mut housing = MeshData::bevel_box(1.1, 0.7, 1.4, 0.12);
+    housing.transform(Mat4::from_translation(vec3(0.0, 0.85, 0.0)));
+    housing.tint([0.8, 0.85, 0.9, 1.0]);
+    turret.append(&housing);
+
+    assert_eq!(turret.vertex_bytes().len(), turret.vertices.len() * 64);
+    assert_eq!(turret.index_bytes().len(), turret.indices.len() * 4);
+
+    let bounds = turret.aabb();
+    let sphere = BoundingSphere::from_aabb(bounds);
+    assert!(sphere.radius > 1.0);
+    assert!(sphere.intersects_aabb(bounds));
+
+    let cam = Camera3d::tactical_perspective(Vec3::ZERO, 24.0);
+    assert!(matches!(cam.mode, CameraMode::Perspective { .. }));
+    let frustum: Frustum = cam.frustum(16.0 / 9.0);
+    assert!(frustum.intersects_aabb(bounds));
+    assert!(frustum.intersects_sphere(sphere));
+
+    let far_away = Aabb::from_center_extents(vec3(200.0, 0.0, 0.0), Vec3::ONE);
+    assert!(!frustum.intersects_aabb(far_away));
+
+    let screen = cam
+        .world_to_screen(vec3(2.0, 0.0, -3.0), 1280.0, 720.0)
+        .unwrap();
+    let picked = cam
+        .pick_ground_plane(screen.x, screen.y, 1280.0, 720.0, 0.0)
+        .unwrap();
+    assert!(picked.abs_diff_eq(vec3(2.0, 0.0, -3.0), 1e-3));
+}
+
+#[test]
+fn skeletal_animation_blending_socket_and_vat_bake() {
+    let mut skel = Skeleton::new(
+        vec![
+        Joint::new("base", None, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+        Joint::new(
+            "turret_yaw",
+            Some(0),
+            vec3(0.0, 1.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ),
+        Joint::new(
+            "barrel",
+            Some(1),
+            vec3(0.0, 0.5, 1.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ),
+    ],
+    );
+    skel.compute_inverse_binds();
+
+    let mut base_mesh = MeshData::octagonal_turret_base(1.0, 1.0);
+    base_mesh.transform(Mat4::from_translation(vec3(0.0, 0.5, 0.0)));
+    let mut skinned = SkinnedMeshData::from_mesh(base_mesh, [0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+
+    let mut barrel_mesh = MeshData::cylinder(0.15, 0.15, 1.2, 8);
+    barrel_mesh.transform(Mat4::from_translation(vec3(0.0, 1.5, 1.0)));
+    let skinned_barrel =
+        SkinnedMeshData::from_mesh(barrel_mesh, [2, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+    skinned.append(&skinned_barrel);
+
+    assert_eq!(skinned.vertex_bytes().len(), skinned.vertices.len() * 88);
+    assert_eq!(skinned.index_bytes().len(), skinned.indices.len() * 4);
+
+    let sweep = AnimClip3d::new("sweep", 2.0, true).with_track(JointTrack::new(1).with_rotation(
+        TrackQuat::new(
+            vec![0.0, 1.0, 2.0],
+            vec![
+                Quat::IDENTITY,
+                Quat::from_rotation_y(FRAC_PI_2),
+                Quat::IDENTITY,
+            ],
+            AnimInterp::Linear,
+        ),
+    ));
+    let recoil = AnimClip3d::new("recoil", 0.5, false).with_track(
+        JointTrack::new(2).with_translation(TrackVec3::new(
+            vec![0.0, 0.25, 0.5],
+            vec![
+                vec3(0.0, 0.5, 1.0),
+                vec3(0.0, 0.5, 0.6),
+                vec3(0.0, 0.5, 1.0),
+            ],
+            AnimInterp::Linear,
+        )),
+    );
+
+    let p_sweep = sweep.sample(&skel, 1.0);
+    let p_recoil = recoil.sample(&skel, 0.25);
+    let blended = p_sweep.blend(&p_recoil, 0.5);
+    let skin_mats = skel.skin_matrices(&blended);
+    assert_eq!(skin_mats.len(), 3);
+
+    // Muzzle socket moves along +X when turret rotates +90° around Y
+    let muzzle_mat = skel.socket_matrix(&p_sweep, 2, Mat4::from_translation(vec3(0.0, 0.0, 0.6)));
+    let muzzle_pos = muzzle_mat.transform_point3(Vec3::ZERO);
+    assert!(muzzle_pos.abs_diff_eq(vec3(1.6, 1.5, 0.0), 1e-4));
+
+    // Single vertex skinning matches full CPU mesh skinning
+    let (v0_p, v0_n) = skin_vertex(&skinned.vertices[0], &skin_mats);
+    let cpu_posed = skin_mesh_cpu(&skinned, &skin_mats);
+    assert!(Vec3::from_array(cpu_posed.vertices[0].pos).abs_diff_eq(v0_p, 1e-5));
+    assert!(Vec3::from_array(cpu_posed.vertices[0].normal).abs_diff_eq(v0_n, 1e-5));
+
+    // Bake looping VAT at 10 FPS (2.0s * 10 = 20 frames)
+    let vat = VatBake::bake_at_fps(&skinned, &skel, &sweep, 10.0);
+    assert_eq!(vat.frame_count, 20);
+    assert_eq!(vat.vertex_count, skinned.vertices.len() as u32);
+    assert_eq!(vat.pos_bytes().len(), vat.pos_rgba32f.len() * 4);
+    assert_eq!(vat.norm_bytes().len(), vat.norm_rgba32f.len() * 4);
+    assert!(!vat.aabb.is_empty());
+}
