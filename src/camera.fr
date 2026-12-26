@@ -191,6 +191,19 @@ impl Camera3d {
     /// Intersects the screen ray at `(sx, sy)` with the horizontal plane `y = plane_y`.
     ///
     /// Returns `None` if the ray is parallel to the plane or points away from it.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use anim3d::Camera3d;
+    /// use math::Vec3;
+    ///
+    /// let cam = Camera3d::tactical_perspective(Vec3::ZERO, 20.0);
+    /// let hit = cam
+    ///     .pick_ground_plane(640.0, 360.0, 1280.0, 720.0, 0.0)
+    ///     .unwrap();
+    /// assert!(hit.abs_diff_eq(Vec3::ZERO, 1e-3));
+    /// ```
     pub fn pick_ground_plane(
         &self,
         sx: f32,

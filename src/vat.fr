@@ -36,6 +36,33 @@ impl VatBake {
     ///
     /// For looping clips, frames sample `[0, duration)` evenly so the last frame wraps seamlessly
     /// into frame `0`. For non-looping clips, frames span `[0, duration]` inclusively.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use anim3d::{AnimClip3d, Joint, MeshData, Skeleton, SkinnedMeshData, VatBake};
+    /// use math::{Quat, Vec3};
+    ///
+    /// let mut skel = Skeleton::new(
+    ///     vec![Joint::new(
+    ///     "root",
+    ///     None,
+    ///     Vec3::ZERO,
+    ///     Quat::IDENTITY,
+    ///     Vec3::ONE,
+    /// )],
+    /// );
+    /// skel.compute_inverse_binds();
+    ///
+    /// let skinned = SkinnedMeshData::from_mesh(
+    ///     MeshData::box_mesh(1.0, 1.0, 1.0),
+    ///     [0, 0, 0, 0],
+    ///     [1.0, 0.0, 0.0, 0.0],
+    /// );
+    /// let clip = AnimClip3d::new("idle", 1.0, true);
+    /// let vat = VatBake::bake(&skinned, &skel, &clip, 4);
+    /// assert_eq!(vat.frame_count, 4);
+    /// ```
     pub fn bake(
         mesh: &SkinnedMeshData,
         skeleton: &Skeleton,
@@ -114,13 +141,28 @@ impl VatBake {
     }
 
     /// Reads the baked position for `(frame, vertex)` (clamped to valid bounds).
+    ///
+    /// Returns `Vec3::ZERO` if the bake is empty or if `pos_rgba32f` does not contain the
+    /// requested texel.
     pub fn sample_position(&self, frame: u32, vertex: u32) -> Vec3 {
         if self.vertex_count == 0 || self.frame_count == 0 {
             return Vec3::ZERO;
         }
         let f = frame.min(self.frame_count - 1) as usize;
         let v = vertex.min(self.vertex_count - 1) as usize;
-        let off = (f * self.vertex_count as usize + v) * 4;
+        let Some(off) = f
+            .checked_mul(self.vertex_count as usize)
+            .and_then(|base| base.checked_add(v))
+            .and_then(|idx| idx.checked_mul(4))
+        else {
+            return Vec3::ZERO;
+        };
+        let Some(end) = off.checked_add(3) else {
+            return Vec3::ZERO;
+        };
+        if end > self.pos_rgba32f.len() {
+            return Vec3::ZERO;
+        }
         Vec3::new(
             self.pos_rgba32f[off],
             self.pos_rgba32f[off + 1],
@@ -129,13 +171,28 @@ impl VatBake {
     }
 
     /// Reads the baked unit normal for `(frame, vertex)` (clamped to valid bounds).
+    ///
+    /// Returns `Vec3::Y` if the bake is empty or if `norm_rgba32f` does not contain the
+    /// requested texel.
     pub fn sample_normal(&self, frame: u32, vertex: u32) -> Vec3 {
         if self.vertex_count == 0 || self.frame_count == 0 {
             return Vec3::Y;
         }
         let f = frame.min(self.frame_count - 1) as usize;
         let v = vertex.min(self.vertex_count - 1) as usize;
-        let off = (f * self.vertex_count as usize + v) * 4;
+        let Some(off) = f
+            .checked_mul(self.vertex_count as usize)
+            .and_then(|base| base.checked_add(v))
+            .and_then(|idx| idx.checked_mul(4))
+        else {
+            return Vec3::Y;
+        };
+        let Some(end) = off.checked_add(3) else {
+            return Vec3::Y;
+        };
+        if end > self.norm_rgba32f.len() {
+            return Vec3::Y;
+        }
         Vec3::new(
             self.norm_rgba32f[off],
             self.norm_rgba32f[off + 1],
@@ -194,22 +251,99 @@ pub fn skin_vertex(v: &SkinnedVertex3d, skin_matrices: &[Mat4]) -> (Vec3, Vec3) 
     (pos, normal)
 }
 
+impl SkinnedVertex3d {
+    /// Applies 4-bone Linear Blend Skinning (LBS) to this vertex, returning
+    /// `(skinned_position, skinned_unit_normal)`.
+    #[inline]
+    pub fn skin(&self, skin_matrices: &[Mat4]) -> (Vec3, Vec3) {
+        skin_vertex(self, skin_matrices)
+    }
+}
+
+impl SkinnedMeshData {
+    /// CPU-skins this mesh into a posed rigid [`MeshData`], transforming positions, normals,
+    /// and authored tangents directly via the blended bone matrices.
+    #[inline]
+    pub fn skin_cpu(&self, skin_matrices: &[Mat4]) -> MeshData {
+        skin_mesh_cpu(self, skin_matrices)
+    }
+}
+
+fn skin_vertex_with_tangent(v: &SkinnedVertex3d, skin_matrices: &[Mat4]) -> (Vec3, Vec3, [f32; 4]) {
+    let bind_pos = Vec3::from_array(v.pos);
+    let bind_norm = Vec3::from_array(v.normal);
+    let bind_tan = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+    let handedness = if v.tangent[3] < 0.0 { -1.0 } else { 1.0 };
+
+    if skin_matrices.is_empty() {
+        let normal = bind_norm.try_normalize().unwrap_or(Vec3::Y);
+        let t_ortho = bind_tan - normal * normal.dot(bind_tan);
+        let t = t_ortho
+            .try_normalize()
+            .unwrap_or_else(|| normal.any_orthonormal_vector());
+        return (bind_pos, normal, [t.x, t.y, t.z, handedness]);
+    }
+
+    let mut blended = Mat4::ZERO;
+    let mut weight_sum = 0.0f32;
+    for k in 0..4 {
+        let w = v.weights[k];
+        let j = v.joints[k] as usize;
+        if w > 0.0 && j < skin_matrices.len() {
+            blended += skin_matrices[j] * w;
+            weight_sum += w;
+        }
+    }
+
+    if weight_sum <= 1e-8 {
+        let normal = bind_norm.try_normalize().unwrap_or(Vec3::Y);
+        let t_ortho = bind_tan - normal * normal.dot(bind_tan);
+        let t = t_ortho
+            .try_normalize()
+            .unwrap_or_else(|| normal.any_orthonormal_vector());
+        return (bind_pos, normal, [t.x, t.y, t.z, handedness]);
+    }
+    if (weight_sum - 1.0).abs() > 1e-5 {
+        blended *= 1.0 / weight_sum;
+    }
+
+    let pos = blended.transform_point3(bind_pos);
+    let linear = Mat3::from_mat4(blended);
+    let normal = linear
+        .try_inverse()
+        .map_or_else(|| linear * bind_norm, |inv| inv.transpose() * bind_norm)
+        .try_normalize()
+        .unwrap_or(Vec3::Y);
+    let t_raw = linear * bind_tan;
+    let t_ortho = t_raw - normal * normal.dot(t_raw);
+    let t = t_ortho
+        .try_normalize()
+        .unwrap_or_else(|| normal.any_orthonormal_vector());
+    let flip = if linear.determinant() < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    (pos, normal, [t.x, t.y, t.z, handedness * flip])
+}
+
 /// CPU-skins an entire [`SkinnedMeshData`] into a posed rigid [`MeshData`].
+///
+/// Transforms positions, normals (via inverse-transpose), and authored tangents directly by the
+/// blended bone matrices so meshes without UVs retain their authored tangent frame.
 pub fn skin_mesh_cpu(mesh: &SkinnedMeshData, skin_matrices: &[Mat4]) -> MeshData {
     let mut vertices = Vec::with_capacity(mesh.vertices.len());
     for v in mesh.vertices.iter() {
-        let (pos, normal) = skin_vertex(v, skin_matrices);
+        let (pos, normal, tangent) = skin_vertex_with_tangent(v, skin_matrices);
         let mut out = Vertex3d::new(pos.to_array(), normal.to_array(), v.uv);
-        out.tangent = v.tangent;
+        out.tangent = tangent;
         out.color = v.color;
         vertices.push(out);
     }
-    let mut out_mesh = MeshData {
+    MeshData {
         vertices,
         indices: mesh.indices.clone(),
-    };
-    out_mesh.compute_tangents();
-    out_mesh
+    }
 }
 
 #[cfg(test)]
@@ -288,7 +422,7 @@ mod tests {
         assert!(bake.aabb.contains_point(vec3(0.0, 2.0, 0.0)));
         assert!(bake.aabb.contains_point(vec3(4.0, 2.0, 0.0)));
 
-        // CPU skinning helper produces matching vertex 0 at final frame
+        // CPU skinning helper produces matching vertex 0 (including skinned tangent) at final frame
         let final_pose = clip.sample(&skel, 1.0);
         let final_skin = skel.skin_matrices(&final_pose);
         let cpu_mesh = skin_mesh_cpu(&skinned, &final_skin);
@@ -296,5 +430,51 @@ mod tests {
             Vec3::from_array(cpu_mesh.vertices[0].pos)
                 .abs_diff_eq(vec3(4.0, 2.0, 0.0), 1e-5)
         );
+        assert!(
+            Vec3::from_array(cpu_mesh.vertices[0].normal)
+                .abs_diff_eq(vec3(0.0, 0.0, -1.0), 1e-5)
+        );
+        // Authored tangent (0, 0, 1) rotated +90 deg around Y => (1, 0, 0), preserved despite [0,
+        // 0] UV
+        let skinned_tan = Vec3::new(
+            cpu_mesh.vertices[0].tangent[0],
+            cpu_mesh.vertices[0].tangent[1],
+            cpu_mesh.vertices[0].tangent[2],
+        );
+        assert!(skinned_tan.abs_diff_eq(vec3(1.0, 0.0, 0.0), 1e-5));
+        assert!((cpu_mesh.vertices[0].tangent[3] - 1.0).abs() < 1e-5);
+        assert_eq!(skinned.skin_cpu(&final_skin), cpu_mesh);
+        assert_eq!(
+            skinned.vertices[0].skin(&final_skin),
+            super::skin_vertex(&skinned.vertices[0], &final_skin)
+        );
+    }
+
+    #[test]
+    fn vat_sample_guards_truncated_or_inconsistent_buffers() {
+        let corrupted = VatBake {
+            vertex_count: 10,
+            frame_count: 4,
+            fps: 30.0,
+            pos_rgba32f: vec![1.0, 2.0, 3.0, 1.0],
+            norm_rgba32f: vec![0.0, 0.0, 1.0, 0.0],
+            aabb: crate::bounds::Aabb::EMPTY,
+        };
+        assert_eq!(corrupted.sample_position(0, 0), vec3(1.0, 2.0, 3.0));
+        assert_eq!(corrupted.sample_normal(0, 0), vec3(0.0, 0.0, 1.0));
+        // Out-of-bounds texels return safe defaults instead of panicking
+        assert_eq!(corrupted.sample_position(3, 9), Vec3::ZERO);
+        assert_eq!(corrupted.sample_normal(3, 9), Vec3::Y);
+
+        let huge = VatBake {
+            vertex_count: u32::MAX,
+            frame_count: u32::MAX,
+            fps: 0.0,
+            pos_rgba32f: Vec::new(),
+            norm_rgba32f: Vec::new(),
+            aabb: crate::bounds::Aabb::EMPTY,
+        };
+        assert_eq!(huge.sample_position(u32::MAX, u32::MAX), Vec3::ZERO);
+        assert_eq!(huge.sample_normal(u32::MAX, u32::MAX), Vec3::Y);
     }
 }

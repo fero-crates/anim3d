@@ -136,9 +136,11 @@ fn skeletal_animation_blending_socket_and_vat_bake() {
     let muzzle_pos = muzzle_mat.transform_point3(Vec3::ZERO);
     assert!(muzzle_pos.abs_diff_eq(vec3(1.6, 1.5, 0.0), 1e-4));
 
-    // Single vertex skinning matches full CPU mesh skinning
+    // Single vertex skinning matches full CPU mesh skinning (both methods and free functions)
     let (v0_p, v0_n) = skin_vertex(&skinned.vertices[0], &skin_mats);
+    assert_eq!(skinned.vertices[0].skin(&skin_mats), (v0_p, v0_n));
     let cpu_posed = skin_mesh_cpu(&skinned, &skin_mats);
+    assert_eq!(skinned.skin_cpu(&skin_mats), cpu_posed);
     assert!(Vec3::from_array(cpu_posed.vertices[0].pos).abs_diff_eq(v0_p, 1e-5));
     assert!(Vec3::from_array(cpu_posed.vertices[0].normal).abs_diff_eq(v0_n, 1e-5));
 
@@ -149,4 +151,11 @@ fn skeletal_animation_blending_socket_and_vat_bake() {
     assert_eq!(vat.pos_bytes().len(), vat.pos_rgba32f.len() * 4);
     assert_eq!(vat.norm_bytes().len(), vat.norm_rgba32f.len() * 4);
     assert!(!vat.aabb.is_empty());
+
+    // Bounds-checked VAT sampling never panics on truncated buffers
+    let mut bad_vat = vat.clone();
+    bad_vat.pos_rgba32f.clear();
+    bad_vat.norm_rgba32f.clear();
+    assert_eq!(bad_vat.sample_position(0, 0), Vec3::ZERO);
+    assert_eq!(bad_vat.sample_normal(0, 0), Vec3::Y);
 }

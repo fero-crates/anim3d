@@ -333,13 +333,22 @@ impl MeshData {
     }
 
     /// Appends another mesh into `self`, offsetting appended indices automatically.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the combined vertex count or any offset index exceeds `u32::MAX`.
     pub fn append(&mut self, other: &MeshData) {
-        let base = self.vertices.len() as u32;
-        self.vertices.extend_from_slice(&other.vertices);
-        self.indices.reserve(other.indices.len());
+        let base = try_checked_vertex_base(self.vertices.len(), other.vertices.len())
+            .expect("mesh vertex count overflow when appending");
+        let mut new_indices = Vec::with_capacity(other.indices.len());
         for &idx in other.indices.iter() {
-            self.indices.push(base + idx);
+            let offset_idx = base
+                .checked_add(idx)
+                .expect("mesh index overflow when appending");
+            new_indices.push(offset_idx);
         }
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.extend_from_slice(&new_indices);
     }
 
     /// Computes the tight axis-aligned bounding box of all vertices.
@@ -452,13 +461,22 @@ impl SkinnedMeshData {
     }
 
     /// Appends another skinned mesh into `self`, offsetting indices automatically.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the combined vertex count or any offset index exceeds `u32::MAX`.
     pub fn append(&mut self, other: &SkinnedMeshData) {
-        let base = self.vertices.len() as u32;
-        self.vertices.extend_from_slice(&other.vertices);
-        self.indices.reserve(other.indices.len());
+        let base = try_checked_vertex_base(self.vertices.len(), other.vertices.len())
+            .expect("skinned mesh vertex count overflow when appending");
+        let mut new_indices = Vec::with_capacity(other.indices.len());
         for &idx in other.indices.iter() {
-            self.indices.push(base + idx);
+            let offset_idx = base
+                .checked_add(idx)
+                .expect("skinned mesh index overflow when appending");
+            new_indices.push(offset_idx);
         }
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.extend_from_slice(&new_indices);
     }
 
     /// Computes the bind-pose axis-aligned bounding box of all vertices.
@@ -469,6 +487,14 @@ impl SkinnedMeshData {
         }
         bounds
     }
+}
+
+fn try_checked_vertex_base(current_len: usize, add_len: usize) -> Option<u32> {
+    let total = (current_len as u64).checked_add(add_len as u64)?;
+    if total > u32::MAX as u64 {
+        return None;
+    }
+    Some(current_len as u32)
 }
 
 fn push_quad(mesh: &mut MeshData, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, normal: Vec3) {
@@ -1220,5 +1246,12 @@ mod tests {
         mirrored.transform(Mat4::from_scale(vec3(-1.0, 2.0, 1.0)));
         assert_valid_mesh(&mirrored);
         assert_outward_winding_convex(&mirrored);
+
+        // Overflow guard check for append vertex base
+        assert_eq!(super::try_checked_vertex_base(10, 20), Some(10));
+        assert_eq!(
+            super::try_checked_vertex_base(u32::MAX as usize, 1),
+            None
+        );
     }
 }
