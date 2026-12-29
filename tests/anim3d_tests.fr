@@ -159,3 +159,39 @@ fn skeletal_animation_blending_socket_and_vat_bake() {
     assert_eq!(bad_vat.sample_position(0, 0), Vec3::ZERO);
     assert_eq!(bad_vat.sample_normal(0, 0), Vec3::Y);
 }
+
+#[test]
+fn camera_with_a_very_far_plane_sees_below_the_ground() {
+    let mut cam = Camera3d::tactical_perspective(Vec3::ZERO, 10.0);
+    cam.near = 0.01;
+    cam.far = 1e6;
+    let below = Aabb::from_center_extents(vec3(0.0, -0.5, 0.0), Vec3::splat(0.1));
+    assert!(cam.frustum(1.0).intersects_aabb(below));
+    let view = Mat4::look_at_rh(vec3(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let frustum =
+        Frustum::from_view_proj(Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1) * view);
+    assert!(frustum.intersects_aabb(below));
+    assert!(!frustum.intersects_sphere(BoundingSphere::new(vec3(0.0, 0.0, 8.0), 1.0)));
+}
+
+#[test]
+fn deep_joint_chain_listed_children_first() {
+    // Joint i hangs on joint i + 1; the last one is the root.
+    let n = 100_000usize;
+    let joints: Vec<Joint> = (0..n)
+        .map(|i| {
+            let parent = if i + 1 < n { Some(i + 1) } else { None };
+            Joint::new("j", parent, Vec3::X, Quat::IDENTITY, Vec3::ONE)
+        })
+        .collect();
+    let skel = Skeleton { joints };
+    let world = skel.world_matrices(&skel.rest_pose());
+    assert_eq!(world[0].w_axis.x, n as f32);
+    assert_eq!(world[n - 1].w_axis.x, 1.0);
+
+    // A cycle ends instead of running for ever.
+    let mut skel = skel;
+    skel.joints.truncate(3);
+    skel.joints[2].parent = Some(0);
+    assert_eq!(skel.world_matrices(&skel.rest_pose()).len(), 3);
+}

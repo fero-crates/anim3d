@@ -189,8 +189,9 @@ impl Skeleton {
         // 0 = unvisited, 1 = visiting (cycle guard), 2 = computed
         let mut state = vec![0u8; n];
 
+        let mut chain = Vec::new();
         for i in 0..n {
-            resolve_joint_world(i, &self.joints, &locals, &mut world, &mut state);
+            resolve_joint_world(i, &self.joints, &locals, &mut world, &mut state, &mut chain);
         }
 
         world
@@ -270,29 +271,36 @@ impl Skeleton {
     }
 }
 
+/// Computes the world matrix of joint `idx` and of its ancestors. `chain` is scratch space: a
+/// skeleton can be deeper than the stack.
 fn resolve_joint_world(
     idx: usize,
     joints: &[Joint],
     locals: &[Mat4],
     world: &mut [Mat4],
     state: &mut [u8],
-) -> Mat4 {
-    if state[idx] == 2 {
-        return world[idx];
-    }
-    if state[idx] == 1 {
-        return Mat4::IDENTITY;
-    }
-    state[idx] = 1;
-    let m = match joints[idx].parent {
-        Some(parent) if parent < joints.len() => {
-            resolve_joint_world(parent, joints, locals, world, state) * locals[idx]
+    chain: &mut Vec<usize>,
+) {
+    chain.clear();
+    let mut curr = Some(idx);
+    while let Some(i) = curr {
+        if i >= joints.len() || state[i] != 0 {
+            break;
         }
-        _ => locals[idx],
-    };
-    world[idx] = m;
-    state[idx] = 2;
-    m
+        state[i] = 1;
+        chain.push(i);
+        curr = joints[i].parent;
+    }
+    while let Some(i) = chain.pop() {
+        world[i] = match joints[i].parent {
+            // (A parent still being visited closes a cycle and counts as the identity.)
+            Some(parent) if parent < joints.len() && state[parent] == 2 => {
+                world[parent] * locals[i]
+            }
+            _ => locals[i],
+        };
+        state[i] = 2;
+    }
 }
 
 /// Keyframe interpolation mode.
